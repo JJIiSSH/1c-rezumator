@@ -2,6 +2,7 @@ import {same,studentChanges,keepPendingEdits} from '/state-sync.mjs';
 import {completeness,normalizeResumeText,inputSignature,legendSignature,studentStatus} from '/engine.mjs';
 import {legendHtml} from '/legend-format.mjs';
 import {batchResumeEligible,batchLegendEligible,batchPackageStage,studentsMissingPackage,studentsMissingResume,studentsWithoutReadyResume,studentsWithoutReadyLegend,studentsPendingNotion,notionEntryPreventsDuplicate} from '/batch-operations.mjs';
+import {MATCHER_PRESETS,parseTags,matchResume,highlightResumeHtml,auditHhResume,formatAuditFeedback} from '/resume-matcher.mjs';
 const $=s=>document.querySelector(s);
 const escape=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let students=[],selected='',tab='questionnaire',token='',currentRulesVersion='',currentLegendRulesVersion='',resultView='resume',generationStarting=false,connected=false,activeJob=null,saveTimer=null,toastTimer=null;
@@ -852,10 +853,11 @@ function jobCard(j,i){const f=(key,label,type='text')=>`<label class="field"><sp
 function renderReadiness(){const c=completeness(current()),n=c.filter(x=>x.ok).length;$('#readinessCount').textContent=`${n} / ${c.length}`;$('#readinessBar').value=n;$('#inputChecks').innerHTML=c.map(x=>`<div class="input-check ${x.ok?'ok':''}"><span class="check-symbol">${x.ok?'✓':'·'}</span><div>${x.label}${!x.ok?`<small>${x.hint}</small>${x.field?`<button class="check-action" data-jump-field="${x.field}">Указать конфигурации →</button>`:''}`:''}</div></div>`).join('');$('#inputChecks').querySelectorAll('[data-jump-field]').forEach(b=>b.onclick=()=>{tab='questionnaire';setTab();renderForm();const field=b.dataset.jumpField==='configurations'?$('#configurationPreset'):$('#formContent [data-field="'+b.dataset.jumpField+'"]');field?.scrollIntoView({behavior:'smooth',block:'center'});field?.focus({preventScroll:true});});$('#generate').disabled=!connected||!modelSettingsReady||modelSaving||!!activeJob||generationStarting||generationBatch?.running||notionBatch?.running||(resultView==='legend'&&!current().result?.resume_text?.trim());renderJobStatus();}
 function updateStale(){updateLegendStale();const s=current(),el=$('#stale');if(!el)return;const oldRules=currentRulesVersion&&s.result?.rules_version!==currentRulesVersion;const changed=s.resultSignature!==signature(s);el.classList.toggle('hidden',!oldRules&&!changed);el.textContent=oldRules?'Правила генерации обновились. Это резюме создано по прежним правилам — сгенерируй новую версию.':'Исходные данные изменились. Сгенерируй новую версию, чтобы учесть правки.';}
 function renderResultMode(){
- const legend=resultView==='legend',s=current();
+ const legend=resultView==='legend',matcher=resultView==='matcher',s=current();
  $$('.result-tab').forEach(b=>{const on=b.dataset.resultView===resultView;b.classList.toggle('active',on);b.setAttribute('aria-selected',String(on));});
- $('#resultHeading').textContent=legend?'Легенда для собеседования':'Резюме и проверка';
- $('#resumeReadiness').classList.toggle('hidden',legend);$('#legendIntro').classList.toggle('hidden',!legend);
+ $('#resultHeading').textContent=matcher?'Проверка резюме по признакам':legend?'Легенда для собеседования':'Резюме и проверка';
+ $('#resumeReadiness').classList.toggle('hidden',legend||matcher);$('#legendIntro').classList.toggle('hidden',!legend);
+ $('.generate-area').classList.toggle('hidden',matcher);
  $('#generate').textContent=legend?'Сгенерировать легенду':'Сгенерировать резюме';
  $('#copyLegendRules').onclick=async()=>{try{const r=await api('/api/legend/rules');await copy(r.prompt);}catch(e){toast(e.message);}};
  $('#legendNotes').value=s.legendNotes||'';
@@ -890,7 +892,138 @@ function renderLegend(){
  $('#saveLegendStudent').onclick=()=>download(`${filename(s)}.json`,JSON.stringify(s,null,2),'application/json');
  renderNotion();updateLegendStale();
 }
-function renderResult(){renderResultMode();if(resultView==='legend'){renderLegend();return;}const s=current(),r=s.result;$('#versionLabel').textContent=r?'Есть результат':'Черновик';if(!r){$('#resultContent').innerHTML='<div class="empty-result"><div class="paper-icon"><i></i><i></i><i></i></div><h3>Здесь появится резюме</h3><p>Заполни анкету или загрузи PDF. Мы соберём текст и покажем, какие сведения стоит дополнить.</p></div>';return;}
+let matcherTags=(()=>{try{const saved=JSON.parse(localStorage.getItem('rezumator:matcher-tags')||'null');return Array.isArray(saved)?parseTags(saved):[...MATCHER_PRESETS[0].tags];}catch{return [...MATCHER_PRESETS[0].tags];}})();
+const matcherState={source:'auto',text:'',fileName:'',showHighlight:false};
+function saveMatcherTags(){try{localStorage.setItem('rezumator:matcher-tags',JSON.stringify(matcherTags));}catch{}}
+function resolveMatcherText(){
+ const s=current();
+ if(matcherState.source==='custom'||matcherState.source==='file')return {text:matcherState.text,label:matcherState.source==='file'?`Файл: ${matcherState.fileName}`:'Свой текст'};
+ if(matcherState.source==='generated'&&s?.result?.resume_text?.trim())return {text:s.result.resume_text,label:'Готовое резюме ученика'};
+ if(matcherState.source==='source'&&s?.resume?.trim())return {text:s.resume,label:'Исходное резюме из анкеты'};
+ if(s?.result?.resume_text?.trim())return {text:s.result.resume_text,label:'Готовое резюме ученика'};
+ if(s?.resume?.trim())return {text:s.resume,label:'Исходное резюме из анкеты'};
+ return {text:'',label:'Вставьте текст или загрузите файл'};
+}
+function matcherScoreTone(score,total){
+ if(!total)return 'neutral';
+ if(score>=75)return 'high';
+ if(score>=40)return 'mid';
+ return 'low';
+}
+function updateMatcherResults(){
+ const container=$('#matcherResults');if(!container)return;
+ const text=$('#matcherText')?.value??'';
+ const audit=auditHhResume(text);
+ const res=matchResume(text,matcherTags);
+ const auditTone=matcherScoreTone(audit.score,audit.totalCount);
+ const tagTone=matcherScoreTone(res.score,res.totalCount);
+ const issuesCount=audit.checks.filter(c=>c.status!=='ok').length;
+ $('#versionLabel').textContent=audit.totalCount?`Чек-лист ${audit.score}% · Теги ${res.totalCount?res.score+'%':'—'}`:(res.totalCount?`Теги ${res.score}%`:'Нет текста');
+ const countEl=$('#matcherCharCount');
+ if(countEl)countEl.textContent=text.trim()?`${text.length.toLocaleString('ru')} симв.`:'Пусто';
+ const auditHtml=audit.totalCount?`<div class="matcher-audit">
+  <div class="matcher-score-card ${auditTone}">
+   <div class="matcher-score-head">
+    <div><span class="matcher-score-value">${audit.score}%</span><span class="matcher-score-sub">Чек-лист hh.ru · ${audit.passedCount} из ${audit.totalCount}${issuesCount?` · правок: ${issuesCount}`:' · всё ок'}</span></div>
+    <button type="button" class="secondary-button matcher-copy-fixes" id="matcherCopyFixes">${issuesCount?'Скопировать правки для ученика':'Скопировать итог'}</button>
+   </div>
+   <div class="matcher-bar" aria-hidden="true"><div class="matcher-bar-fill" style="width:${audit.score}%"></div></div>
+  </div>
+  <div class="matcher-audit-list">${audit.checks.map(c=>`<div class="matcher-audit-row ${c.status}"><span class="matcher-audit-icon">${c.status==='ok'?'✓':c.status==='warn'?'!':'✕'}</span><div><strong>${escape(c.label)}</strong><small>${escape(c.detail)}</small></div></div>`).join('')}</div>
+ </div>`:'';
+ const tagsHtml=`<div class="matcher-score-card ${tagTone}"><div class="matcher-score-head"><div><span class="matcher-score-value">${res.totalCount?res.score+'%':'—'}</span><span class="matcher-score-sub">${res.totalCount?`Навыки: совпало ${res.matchedCount} из ${res.totalCount}`:'Добавьте навыки или выберите пресет'}</span></div></div><div class="matcher-bar" aria-hidden="true"><div class="matcher-bar-fill" style="width:${res.totalCount?res.score:0}%"></div></div></div>${res.totalCount?`<div class="matcher-groups"><div class="matcher-group"><h4>Найдено · ${res.matched.length}</h4><div class="matcher-chips">${res.matched.length?res.matched.map(item=>`<span class="matcher-chip hit">${escape(item.tag)}<b>×${item.count}</b></span>`).join(''):'<span class="matcher-empty">Пока нет совпадений</span>'}</div></div><div class="matcher-group"><h4>Не найдено · ${res.missing.length}</h4><div class="matcher-chips">${res.missing.length?res.missing.map(item=>`<span class="matcher-chip miss">${escape(item.tag)}</span>`).join(''):'<span class="matcher-empty">Все признаки найдены</span>'}</div></div></div>`:''}${text.trim()&&res.matched.length?`<details class="matcher-highlight" ${matcherState.showHighlight?'open':''}><summary>Подсветка совпадений в тексте</summary><pre class="matcher-preview">${highlightResumeHtml(text,res.matched)}</pre></details>`:''}`;
+ container.innerHTML=auditHtml+tagsHtml;
+ const copyFixes=$('#matcherCopyFixes');
+ if(copyFixes)copyFixes.onclick=()=>copy(formatAuditFeedback(audit));
+ const details=container.querySelector('.matcher-highlight');
+ if(details)details.ontoggle=()=>{matcherState.showHighlight=details.open;};
+}
+async function loadMatcherFile(file){
+ if(!file)return;
+ if(file.size>15_000_000){toast('Файл должен быть меньше 15 МБ');return;}
+ const lower=file.name.toLowerCase();
+ const title=$('#matcherUploadTitle');
+ if(title)title.textContent='Читаем файл…';
+ try{
+  let text='',meta='';
+  if(lower.endsWith('.pdf')||file.type==='application/pdf'){
+   const r=await api('/api/pdf',{method:'POST',headers:{'Content-Type':'application/pdf'},body:file});
+   text=r.text;
+   meta=r.pages?` · ${r.pages} стр.`:'';
+  }else if(lower.endsWith('.docx')||file.type==='application/vnd.openxmlformats-officedocument.wordprocessingml.document'){
+   const r=await api('/api/docx',{method:'POST',headers:{'Content-Type':'application/vnd.openxmlformats-officedocument.wordprocessingml.document'},body:file});
+   text=r.text;
+  }else if(lower.endsWith('.txt')||lower.endsWith('.md')||file.type==='text/plain'){
+   text=(await file.text()).slice(0,120_000);
+   if(!text.trim())throw new Error('Текстовый файл пуст.');
+  }else{
+   throw new Error('Поддерживаются файлы PDF, DOCX и TXT.');
+  }
+  matcherState.source='file';matcherState.text=text;matcherState.fileName=file.name+meta;
+  renderMatcher();
+  toast(`Прочитан файл: ${file.name}${meta}`);
+ }catch(err){
+  toast(err.message||'Не удалось прочитать файл');
+  if(title)title.textContent=matcherState.fileName||'Загрузить PDF для мэтча';
+ }
+}
+async function uploadMatcherFile(e){
+ const file=e.target.files?.[0];
+ e.target.value='';
+ await loadMatcherFile(file);
+}
+function renderMatcher(){
+ const s=current();
+ const resolved=resolveMatcherText();
+ const hasGenerated=Boolean(s?.result?.resume_text?.trim());
+ const hasSource=Boolean(s?.resume?.trim());
+ $('#resultContent').innerHTML=`<div class="matcher-panel">
+  <div class="matcher-block">
+   <div class="matcher-block-head"><strong>Признаки / навыки</strong><button type="button" class="danger-link" id="matcherClearTags" ${matcherTags.length?'':'disabled'}>Очистить список</button></div>
+   <div class="matcher-presets">${MATCHER_PRESETS.map(p=>`<button type="button" class="matcher-preset" data-preset="${escape(p.id)}">+ ${escape(p.label)}</button>`).join('')}</div>
+   <form id="matcherTagForm" class="matcher-tag-form"><input id="matcherTagInput" type="text" placeholder="Добавить навык (или список через запятую; синонимы через /)" autocomplete="off"><button type="submit" class="secondary-button">Добавить</button></form>
+   <div class="matcher-tags" id="matcherTagList">${matcherTags.length?matcherTags.map((tag,i)=>`<span class="matcher-tag">${escape(tag)}<button type="button" data-remove-tag="${i}" aria-label="Удалить ${escape(tag)}">×</button></span>`).join(''):'<span class="matcher-empty">Список признаков пуст — добавьте теги или выберите пресет выше.</span>'}</div>
+  </div>
+  <div class="matcher-block">
+   <div class="matcher-block-head"><strong>Резюме для проверки</strong><span class="matcher-meta"><span id="matcherSourceLabel">${escape(resolved.label)}</span> · <span id="matcherCharCount"></span></span></div>
+   <label class="upload matcher-dropzone" tabindex="0" id="matcherDropzone">↑ <span id="matcherUploadTitle">${escape(matcherState.source==='file'&&matcherState.fileName?matcherState.fileName:'Загрузить PDF для мэтча')}</span><small>Перетащите PDF сюда или нажмите для выбора · также поддерживаются DOCX и TXT (до 15 МБ)</small><input id="matcherFile" type="file" accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"></label>
+   <div class="matcher-sources">
+    <button type="button" class="secondary-button" id="matcherUseGenerated" ${hasGenerated?'':'disabled'}>Из готового резюме</button>
+    <button type="button" class="secondary-button" id="matcherUseSource" ${hasSource?'':'disabled'}>Из исходного резюме</button>
+    <button type="button" class="text-button matcher-clear-text" id="matcherClearText">Очистить</button>
+   </div>
+   <textarea id="matcherText" class="matcher-textarea" placeholder="Или вставьте текст резюме вручную">${escape(resolved.text)}</textarea>
+  </div>
+  <div id="matcherResults"></div>
+ </div>`;
+ const addFromInput=()=>{
+  const input=$('#matcherTagInput');
+  const added=parseTags(input.value);
+  if(!added.length)return;
+  matcherTags=parseTags([...matcherTags,...added]);
+  saveMatcherTags();
+  input.value='';
+  renderMatcher();
+  $('#matcherTagInput')?.focus();
+ };
+ $('#matcherTagForm').onsubmit=e=>{e.preventDefault();addFromInput();};
+ $('#matcherTagInput').onkeydown=e=>{if(e.key===','){e.preventDefault();addFromInput();}};
+ $('#matcherClearTags').onclick=()=>{matcherTags=[];saveMatcherTags();renderMatcher();};
+ $('#resultContent').querySelectorAll('[data-remove-tag]').forEach(btn=>btn.onclick=()=>{matcherTags.splice(Number(btn.dataset.removeTag),1);saveMatcherTags();renderMatcher();});
+ $('#resultContent').querySelectorAll('[data-preset]').forEach(btn=>btn.onclick=()=>{const preset=MATCHER_PRESETS.find(p=>p.id===btn.dataset.preset);if(!preset)return;matcherTags=parseTags([...matcherTags,...preset.tags]);saveMatcherTags();renderMatcher();toast(`Добавлен пресет: ${preset.label}`);});
+ $('#matcherUseGenerated').onclick=()=>{matcherState.source='generated';matcherState.fileName='';renderMatcher();};
+ $('#matcherUseSource').onclick=()=>{matcherState.source='source';matcherState.fileName='';renderMatcher();};
+ $('#matcherFile').onchange=uploadMatcherFile;
+ const dropzone=$('#matcherDropzone');
+ dropzone.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();$('#matcherFile').click();}};
+ dropzone.ondragover=e=>{e.preventDefault();dropzone.classList.add('dragover');};
+ dropzone.ondragleave=()=>dropzone.classList.remove('dragover');
+ dropzone.ondrop=e=>{e.preventDefault();dropzone.classList.remove('dragover');const file=e.dataTransfer?.files?.[0];if(file)void loadMatcherFile(file);};
+ $('#matcherClearText').onclick=()=>{matcherState.source='custom';matcherState.text='';matcherState.fileName='';renderMatcher();$('#matcherText')?.focus();};
+ $('#matcherText').oninput=e=>{matcherState.source='custom';matcherState.text=e.target.value;matcherState.fileName='';$('#matcherSourceLabel').textContent='Свой текст';updateMatcherResults();};
+ updateMatcherResults();
+}
+function renderResult(){renderResultMode();if(resultView==='matcher'){renderMatcher();return;}if(resultView==='legend'){renderLegend();return;}const s=current(),r=s.result;$('#versionLabel').textContent=r?'Есть результат':'Черновик';if(!r){$('#resultContent').innerHTML='<div class="empty-result"><div class="paper-icon"><i></i><i></i><i></i></div><h3>Здесь появится резюме</h3><p>Заполни анкету или загрузи PDF. Мы соберём текст и покажем, какие сведения стоит дополнить.</p></div>';return;}
  const cleanResume=normalizeResumeText(r.resume_text);if(cleanResume!==r.resume_text){r.resume_text=cleanResume;scheduleSave();}
  const labels={present:'Есть',missing:'Не хватает',clarify:'Уточнить',not_applicable:'Не требуется'};
  $('#resultContent').innerHTML=`<div id="stale" class="stale hidden">Исходные данные изменились. Сгенерируй новую версию, чтобы учесть правки.</div><div class="result-actions"><button class="secondary-button" id="copyResume">Копировать</button><button class="secondary-button" id="downloadTxt">Скачать TXT</button><button class="secondary-button" id="printPdf">Скачать PDF</button><button class="secondary-button" id="downloadJson">Сохранить анкету</button></div><div class="notion-export" id="notionExport"></div><p class="result-summary">${escape(r.summary)}</p><textarea class="resume-output" id="resumeOutput" aria-label="Редактор готового резюме">${escape(r.resume_text)}</textarea><div class="result-details"><details open><summary>Проверка резюме · ${r.checks.filter(c=>c.status==='missing'||c.status==='clarify').length} уточнений</summary>${r.checks.map(c=>`<div class="audit-item ${c.status}"><strong>${escape(c.label)}</strong><span class="tag">${labels[c.status]||'Уточнить'}</span><p>${escape(c.detail)}</p>${c.evidence?`<small>Основание: ${escape(c.evidence)}</small>`:''}</div>`).join('')}</details><details ${r.questions.length?'open':''}><summary>Вопросы ученику · ${r.questions.length}</summary><ul>${r.questions.map(q=>`<li>${escape(q)}</li>`).join('')}</ul></details><details><summary>Что изменено</summary><ul>${r.changes.map(q=>`<li>${escape(q)}</li>`).join('')}</ul></details></div>`;

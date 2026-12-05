@@ -20,6 +20,7 @@ import path from 'node:path';
 import {buildPrompt,validateStudent,normalizeResumeText,buildLegendPrompt,inputSignature,legendSignature} from './engine.mjs';
 import {runModel} from './model-runner.mjs';
 import {produceMaterial} from './material-workflow.mjs';
+import {extractDocxText} from './docx-extract.mjs';
 const root=path.dirname(fileURLToPath(import.meta.url));
 let port=Number(process.env.REZUMATOR_PORT||4317);
 let origin=`http://127.0.0.1:${port}`;
@@ -316,7 +317,12 @@ const server=http.createServer(async(req,res)=>{try{
    const result=JSON.parse(output);if(!result.text.trim())throw new Error('В PDF нет текстового слоя. Вставьте текст резюме вручную.');json(res,200,result);
   }finally{await rm(dir,{recursive:true,force:true});}return;
  }
- const assets={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/engine.mjs':'../engine.mjs','/legend-plan.mjs':'../legend-plan.mjs','/legend-format.mjs':'../legend-format.mjs','/state-sync.mjs':'../state-sync.mjs','/batch-operations.mjs':'../batch-operations.mjs','/connections-ui.mjs':'connections-ui.mjs'};
+ if(url.pathname==='/api/docx'&&req.method==='POST'){
+  const bytes=await body(req,15_000_000);
+  const text=extractDocxText(bytes);
+  json(res,200,{text});return;
+ }
+ const assets={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/engine.mjs':'../engine.mjs','/legend-plan.mjs':'../legend-plan.mjs','/legend-format.mjs':'../legend-format.mjs','/state-sync.mjs':'../state-sync.mjs','/batch-operations.mjs':'../batch-operations.mjs','/resume-matcher.mjs':'../resume-matcher.mjs','/connections-ui.mjs':'connections-ui.mjs'};
  if(req.method==='GET'&&assets[url.pathname]){const name=assets[url.pathname];const b=await readFile(path.join(root,'public',name));res.writeHead(200,{'Content-Type':name.endsWith('.html')?'text/html; charset=utf-8':name.endsWith('.css')?'text/css; charset=utf-8':'text/javascript; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"});res.end(b);return;}
  json(res,404,{error:'Не найдено'});
  }catch(e){if(!res.headersSent)json(res,400,{error:e.message||'Ошибка запроса'});else res.end();}});
