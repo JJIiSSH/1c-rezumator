@@ -1,12 +1,14 @@
 import {same,studentChanges,keepPendingEdits} from '/state-sync.mjs';
 import {completeness,normalizeResumeText,inputSignature,legendSignature,studentStatus} from '/engine.mjs';
 import {legendHtml} from '/legend-format.mjs';
-import {batchResumeEligible,batchLegendEligible,studentsMissingResume,studentsWithoutReadyResume,studentsWithoutReadyLegend,studentsPendingNotion,notionEntryPreventsDuplicate} from '/batch-operations.mjs';
+import {batchResumeEligible,batchLegendEligible,batchPackageStage,studentsMissingPackage,studentsMissingResume,studentsWithoutReadyResume,studentsWithoutReadyLegend,studentsPendingNotion,notionEntryPreventsDuplicate} from '/batch-operations.mjs';
 const $=s=>document.querySelector(s);
 const escape=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let students=[],selected='',tab='questionnaire',token='',currentRulesVersion='',currentLegendRulesVersion='',resultView='resume',generationStarting=false,connected=false,activeJob=null,saveTimer=null,toastTimer=null;
 let notionEntries={},notionContainer=null,notionTimer=null,notionWorkspaceName='',generationBatch=null,notionBatch=null,autoNotionStudentId=null;
 const jobMessages=new Map();
+let generationLimit=3;
+let batchSaveQueue=Promise.resolve(),batchPublicationQueue=Promise.resolve();
 let startingStudentId=null;
 let savedStudents=[],saving=false,syncing=false,statePoll=null,loaded=false;
 const blank={name:'',telegram:'',age:'',github:'',location:'РФ',urgent:false,resumeReady:false,legendReady:false,sourceUrl:'',project:'',configurations:'',tasks:'',complex:'',resume:'',pdfName:'',title:'Программист 1С',track:'Универсальный профиль',targetExperienceYears:'',notes:'',showAge:false,showGithub:true,fillMetrics:true,metrics:[],jobs:[],result:null,resultSignature:'',legend:null,legendSignature:'',legendNotes:''};
@@ -17,7 +19,7 @@ async function api(url,opts={}){
  let r=await fetch(url,{...opts,headers:{'x-rezumator-token':token,...opts.headers}});
  if(r.status===403){token=(await(await fetch('/api/session')).json()).token;r=await fetch(url,{...opts,headers:{'x-rezumator-token':token,...opts.headers}});}
  let d;try{d=await r.json();}catch{throw new Error('Локальный сервер недоступен. Перезапустите 1с-резюматор.');}
- if(!r.ok){const e=new Error(d.error||'Не удалось выполнить запрос');e.status=r.status;throw e;}return d;
+ if(!r.ok){const e=new Error(d.error||'Не удалось выполнить запрос');e.status=r.status;e.code=d.code||d.errorCode;throw e;}return d;
 }
 function replaceLocalState(next){
  const oldCurrent=structuredClone(current());
@@ -32,16 +34,22 @@ function replaceLocalState(next){
  render();
  const restored=selector?$(selector):null;if(restored){restored.focus({preventScroll:true});if(cursor.start!=null&&restored.setSelectionRange)restored.setSelectionRange(cursor.start,cursor.end);restored.scrollTop=cursor.scroll||0;}
 }
-async function save(){
+async function save({generationJobId}={}){
  clearTimeout(saveTimer);saveTimer=null;if(saving||!loaded)return;
  const sent=structuredClone(students),changes=studentChanges(savedStudents,sent);if(!changes.length)return;
  saving=true;$('#saveStatus').textContent='Сохраняем…';
  try{
-  const response=await api('/api/state/changes',{method:'POST',body:JSON.stringify(changes),headers:{'Content-Type':'application/json'}});
+  const headers={'Content-Type':'application/json'};
+  if(generationJobId)headers['x-rezumator-generation-job']=generationJobId;
+  const response=await api('/api/state/changes',{method:'POST',body:JSON.stringify(changes),headers});
   const next=keepPendingEdits(sent,students,response.students);savedStudents=structuredClone(response.students);replaceLocalState(next);
   $('#saveStatus').textContent='Сохранено на компьютере';
   if(studentChanges(savedStudents,students).length)scheduleSave();
- }catch(e){$('#saveStatus').textContent='Не сохранено';toast(e.message);}finally{saving=false;}
+ }catch(e){
+  $('#saveStatus').textContent='Не сохранено';
+  if(generationJobId)return e;
+  toast(e.message);
+ }finally{saving=false;}
 }
 function scheduleSave(){clearTimeout(saveTimer);$('#saveStatus').textContent='Есть изменения';saveTimer=setTimeout(save,600);}
 async function syncState(){
@@ -321,67 +329,381 @@ function saveGenerationBatch(){
  if(generationBatch?.running)sessionStorage.setItem('rezumator:generation-batch',JSON.stringify(generationBatch));
  else sessionStorage.removeItem('rezumator:generation-batch');
 }
+function activeBatchTasks(batch){
+ return batch.tasks.filter(task=>task.phase!=='publishing').length;
+}
 function renderBatchControls(){
- const generate=$('#generateMissing'),generateNotReady=$('#generateNotReady'),generateLegends=$('#generateLegends'),stop=$('#stopGenerationBatch'),notion=$('#exportAllNotion'),status=$('#batchStatus');if(!generate||!generateNotReady||!generateLegends||!stop||!notion||!status)return;
+ const generate=$('#generateMissing'),generateNotReady=$('#generateNotReady'),generateLegends=$('#generateLegends'),generatePackages=$('#generatePackages'),stop=$('#stopGenerationBatch'),notion=$('#exportAllNotion'),status=$('#batchStatus');
+ if(!generate||!generateNotReady||!generateLegends||!stop||!notion||!status)return;
  const missing=studentsMissingResume(students).length,notReady=studentsWithoutReadyResume(students).length,legends=studentsWithoutReadyLegend(students).length,pending=studentsPendingNotion(students,notionEntries).length;
+ const packages=studentsMissingPackage(students).length;
  generate.textContent=`Сгенерировать всем без резюме · ${missing}`;
  generateNotReady.textContent=`Сгенерировать без галочки «Готово» · ${notReady}`;
  generateLegends.textContent=`Сгенерировать легенды всем без галочки «Легенда готова» · ${legends}`;
+ if(generatePackages)generatePackages.textContent=`Создать недостающие резюме и легенды · ${packages}`;
+ const busy=Boolean(activeJob||generationStarting||generationBatch?.running||notionBatch?.running);
+ generate.disabled=busy||!missing;
+ generateNotReady.disabled=busy||!notReady;
+ generateLegends.disabled=busy||!legends;
+ if(generatePackages)generatePackages.disabled=busy||!packages;
+ stop.classList.toggle('hidden',!generationBatch?.running);
+ stop.disabled=Boolean(generationBatch?.userStopped);
  if(generationBatch?.running){
-  const current=Math.min(generationBatch.completed+generationBatch.failed+1,generationBatch.total);
-  const activeButton=generationBatch.kind==='legend'?generateLegends:generationBatch.mode==='not_ready'?generateNotReady:generate;
-  activeButton.textContent=`Генерация · ${current}/${generationBatch.total}`;
-  generate.disabled=true;generateNotReady.disabled=true;generateLegends.disabled=true;stop.classList.remove('hidden');stop.disabled=false;
- }else{generate.disabled=Boolean(activeJob||generationStarting||notionBatch?.running||!missing);generateNotReady.disabled=Boolean(activeJob||generationStarting||notionBatch?.running||!notReady);generateLegends.disabled=Boolean(activeJob||generationStarting||notionBatch?.running||!legends);stop.classList.add('hidden');}
+  const batch=generationBatch;
+  const activeButton=batch.kind==='package'?generatePackages:batch.kind==='legend'?generateLegends:batch.mode==='not_ready'?generateNotReady:generate;
+  if(activeButton)activeButton.textContent=`Генерация · ${batch.completed}/${batch.total}`;
+ }
  if(notionBatch?.running){notion.textContent=`Добавляем в Notion · ${notionBatch.completed+notionBatch.failed+1}/${notionBatch.total}`;notion.disabled=true;}
- else{notion.textContent=`Добавить готовые в Notion · ${pending}`;notion.disabled=Boolean(activeJob||generationStarting||generationBatch?.running||!pending);}
+ else{notion.textContent=`Добавить готовые в Notion · ${pending}`;notion.disabled=busy||!pending;}
  status.textContent=generationBatch?.message||notionBatch?.message||'';
 }
-function advanceGenerationBatch(success){
- if(!generationBatch)return;
- const stopped=!generationBatch.running;
- if(success)generationBatch.completed++;else if(!stopped)generationBatch.failed++;
- const notionErrors=(generationBatch.notionFailed?` Ошибок отправки в Notion: ${generationBatch.notionFailed}.`:'')+(generationBatch.mapFailed?` Ошибок создания карты: ${generationBatch.mapFailed}.`:'');
- generationBatch.currentId=null;generationBatch.message=`Готово ${generationBatch.completed} из ${generationBatch.total}${generationBatch.failed?`, ошибок: ${generationBatch.failed}`:''}${notionErrors}`;
- if(!generationBatch.running||!generationBatch.queue.length){
-  generationBatch.running=false;generationBatch.message=stopped?`Массовая генерация остановлена. Готово: ${generationBatch.completed}.`:`Массовая генерация завершена: ${generationBatch.completed} готово${generationBatch.failed?`, ${generationBatch.failed} с ошибкой`:''}.`;
-  generationBatch.message+=notionErrors;
-  saveGenerationBatch();renderBatchControls();toast(generationBatch.message);return;
+function updateBatchProgress(batch){
+ const notices=[];
+ if(batch.failed)notices.push(`Ошибок генерации: ${batch.failed}.`);
+ if(batch.skipped)notices.push(`Пропущено: ${batch.skipped}.`);
+ if(batch.notionFailed)notices.push(`Ошибок Notion: ${batch.notionFailed}.`);
+ if(batch.mapFailed)notices.push(`Ошибок Excalidraw: ${batch.mapFailed}.`);
+ if(batch.tasks.length===0&&(batch.stopping||!batch.queue.length)){
+  batch.running=false;
+  const remaining=batch.queue.length+batch.cancelled;
+  batch.message=batch.stopping?`Очередь остановлена. ${batch.stopReason} Осталось: ${remaining}.`:'Массовая генерация завершена.';
+  batch.message+=` Готово: ${batch.completed} из ${batch.total}. ${notices.join(' ')}`.trimEnd();
+  toast(batch.message);
+ }else{
+  const generating=activeBatchTasks(batch);
+  const publishing=batch.tasks.length-generating;
+  batch.message=[
+   batch.stopping?batch.stopReason:'',`Готово: ${batch.completed} из ${batch.total}.`,
+   `В работе: ${generating}. В очереди: ${batch.queue.length}.`,
+   publishing?`Ожидают публикацию или публикуются: ${publishing}.`:'',...notices
+  ].filter(Boolean).join(' ');
  }
- saveGenerationBatch();renderBatchControls();setTimeout(startNextGenerationBatch,250);
+ saveGenerationBatch();
+ renderBatchControls();
+ renderReadiness();
+}
+function finishBatchTask(batch,task,outcome){
+ if(!batch.tasks.includes(task))return;
+ batch.tasks=batch.tasks.filter(item=>item!==task);
+ batch[outcome]++;
+ void startNextGenerationBatch();
+}
+function selectedBatchStage(batch,student){
+ if(batch.kind==='package')return batchPackageStage(student);
+ if(batch.kind==='legend')return batchLegendEligible(student)?'legend':null;
+ return batchResumeEligible(student,batch.mode||'missing')?'resume':null;
+}
+function generationSignature(student,kind){
+ return kind==='legend'?legendSignature(student):signature(student);
+}
+function generationOutput(student,kind){
+ return kind==='legend'?student.legend:student.result;
+}
+function batchStoppedByProvider(code){
+ return ['GENERATION_QUOTA','GENERATION_RATE_LIMIT','GENERATION_AUTH','GENERATION_ACCESS','GENERATION_SERVICE','GENERATION_CONNECTION'].includes(code);
+}
+function pauseBatch(batch,reason){
+ batch.stopping=true;
+ batch.stopReason=reason;
 }
 async function startNextGenerationBatch(){
- if(!generationBatch?.running||activeJob||generationStarting)return;
- const batch=generationBatch,kind=batch.kind||'resume';
- while(batch.queue.length){
-  const id=generationBatch.queue.shift(),student=students.find(s=>s.id===id);
-  if(kind==='legend'?!batchLegendEligible(student):!batchResumeEligible(student,generationBatch.mode||'missing')){generationBatch.completed++;continue;}
-  generationBatch.currentId=id;generationBatch.message=`${kind==='legend'?'Легенда':'Резюме'}: ${student.name||student.telegram||'ученик'}`;saveGenerationBatch();renderBatchControls();
-  generationStarting=true;startingStudentId=id;showJob(`Запускаем ${providerName(generationSettings?.provider)}…`,false,id);
-  try{
-   const snapshot=structuredClone(student),j=await api(kind==='legend'?'/api/legend/generate':'/api/generate',{method:'POST',body:JSON.stringify(snapshot)});
-   activeJob={id:j.id,studentId:id,kind,provider:j.provider,providerName:j.providerName,signature:kind==='legend'?legendSignature(snapshot):signature(snapshot),batch:true};
-   sessionStorage.setItem('rezumator:job',JSON.stringify(activeJob));renderJobStatus();renderReadiness();
-   if(!batch.running)await api('/api/jobs/'+j.id,{method:'DELETE'});
-   setTimeout(pollJob,1200);return;
-  }catch(e){showJob(e.message,true,id);generationBatch.running=false;generationBatch.queue.unshift(id);generationBatch.currentId=null;generationBatch.message=`Очередь остановлена: ${e.message} Генерация не запущена; осталось анкет: ${generationBatch.queue.length}.`;saveGenerationBatch();renderBatchControls();toast(generationBatch.message);return;}
-  finally{generationStarting=false;startingStudentId=null;renderReadiness();renderBatchControls();}
+ const batch=generationBatch;
+ if(!batch?.running)return;
+ if(batch.stopping||activeJob||generationStarting){updateBatchProgress(batch);return;}
+ const started=[];
+ while(batch.queue.length&&activeBatchTasks(batch)<generationLimit){
+  const studentId=batch.queue.shift();
+  const student=students.find(item=>item.id===studentId);
+  if(!selectedBatchStage(batch,student)){batch.skipped++;continue;}
+  const task={studentId,phase:'next',job:null};
+  batch.tasks.push(task);
+  started.push(startBatchTask(batch,task));
  }
- generationBatch.running=false;generationBatch.message=`Массовая генерация завершена: ${generationBatch.completed} готово${generationBatch.failed?`, ${generationBatch.failed} с ошибкой`:''}.`;saveGenerationBatch();renderBatchControls();toast(generationBatch.message);
+ updateBatchProgress(batch);
+ await Promise.all(started);
+}
+async function startBatchTask(batch,task){
+ if(!batch.tasks.includes(task))return;
+ if(batch.stopping||task.cancelRequested){finishBatchTask(batch,task,'cancelled');return;}
+ const student=students.find(item=>item.id===task.studentId);
+ const kind=selectedBatchStage(batch,student);
+ if(!kind){
+  finishBatchTask(batch,task,task.resumeSaved?'completed':'skipped');
+  return;
+ }
+ const snapshot=structuredClone(student);
+ task.phase='starting';
+ task.requestId=crypto.randomUUID();
+ task.job={kind,signature:generationSignature(snapshot,kind),beforeOutput:JSON.stringify(generationOutput(snapshot,kind)??null)};
+ saveGenerationBatch();
+ showJob(`Запускаем ${providerName(generationSettings?.provider)}…`,false,task.studentId);
+ try{
+  const job=await api(kind==='legend'?'/api/legend/generate':'/api/generate',{
+   method:'POST',headers:{'x-rezumator-request-id':task.requestId},body:JSON.stringify(snapshot)
+  });
+  await attachBatchJob(task,job);
+ }catch(error){
+  if(task.cancelRequested&&error.status){finishBatchTask(batch,task,'cancelled');return;}
+  if(error.code==='GENERATION_CAPACITY'||error.code==='GENERATION_STUDENT_BUSY'){
+   task.phase='waiting';
+   task.job=null;
+   task.requestId=null;
+   showJob(error.message,false,task.studentId);
+   saveGenerationBatch();
+   setTimeout(()=>void startBatchTask(batch,task),2000);
+   return;
+  }
+  if(!error.status){
+   // The POST may have reached the server. Recover this attempt by its request ID.
+   setTimeout(()=>void recoverBatchStart(batch,task),1000);
+   return;
+  }
+  pauseBatch(batch,error.message);
+  showJob(error.message,true,task.studentId);
+  finishBatchTask(batch,task,'failed');
+ }
+}
+async function attachBatchJob(task,job){
+ Object.assign(task.job,{id:job.id,provider:job.provider,providerName:job.providerName});
+ task.phase='generating';
+ saveGenerationBatch();
+ if(task.cancelRequested)await cancelBatchTask(task);
+ renderJobStatus();
+ const batch=generationBatch;
+ setTimeout(()=>void pollBatchTask(batch,task),1200);
+}
+async function recoverBatchStart(batch,task,misses=0){
+ if(!batch.tasks.includes(task))return;
+ try{
+  const job=await api('/api/jobs?requestId='+encodeURIComponent(task.requestId));
+  if(job.id){await attachBatchJob(task,job);return;}
+  setTimeout(()=>void recoverBatchStart(batch,task),1000);
+ }catch(error){
+  if(error.status===403||(error.status===404&&misses>=2)){
+   const message='Запуск задания не подтверждён. Проверьте анкету перед повторной генерацией.';
+   showJob(message,true,task.studentId);
+   pauseBatch(batch,message);
+   finishBatchTask(batch,task,task.cancelRequested?'cancelled':'failed');
+   return;
+  }
+  setTimeout(()=>void recoverBatchStart(batch,task,misses+(error.status===404?1:0)),2000);
+ }
 }
 async function startGenerationBatch(mode='missing',kind='resume'){
  if(activeJob||generationStarting||generationBatch?.running||notionBatch?.running)return;
  await save();if(saving||studentChanges(savedStudents,students).length){toast('Сначала дождитесь сохранения анкет.');return;}
  if(activeJob||generationStarting||generationBatch?.running||notionBatch?.running)return;
- const queue=(kind==='legend'?studentsWithoutReadyLegend(students):mode==='not_ready'?studentsWithoutReadyResume(students):studentsMissingResume(students)).map(s=>s.id);
- if(!queue.length){toast(kind==='legend'?'Нет учеников с резюме без галочки «Легенда готова».':mode==='not_ready'?'У всех заполненных учеников есть галочка «Резюме готово».':'У всех заполненных учеников уже есть резюме.');renderBatchControls();return;}
- generationBatch={running:true,kind,mode,queue,total:queue.length,completed:0,failed:0,notionFailed:0,mapFailed:0,currentId:null,message:`В очереди: ${queue.length}`};saveGenerationBatch();renderBatchControls();startNextGenerationBatch();
+ const eligible=kind==='package'?studentsMissingPackage(students):kind==='legend'?studentsWithoutReadyLegend(students):mode==='not_ready'?studentsWithoutReadyResume(students):studentsMissingResume(students);
+ const queue=eligible.map(student=>student.id);
+ if(!queue.length){
+  const message=kind==='package'?'Нет анкет с недостающим резюме или легендой.':kind==='legend'?'Нет учеников с резюме без галочки «Легенда готова».':mode==='not_ready'?'У всех заполненных учеников есть галочка «Резюме готово».':'У всех заполненных учеников уже есть резюме.';
+  toast(message);
+  renderBatchControls();
+  return;
+ }
+ generationBatch={running:true,kind,mode,queue,tasks:[],total:queue.length,completed:0,failed:0,skipped:0,cancelled:0,notionFailed:0,mapFailed:0};
+ await startNextGenerationBatch();
+}
+async function cancelBatchTask(task){
+ task.cancelRequested=true;
+ saveGenerationBatch();
+ const jobId=task.job?.id;
+ if(!jobId||task.phase!=='generating')return;
+ try{
+  await api('/api/jobs/'+jobId,{method:'DELETE'});
+  showJob('Останавливаем генерацию…',false,task.studentId);
+ }catch(error){
+  showJob(error.message,true,task.studentId);
+  if(error.status!==404&&error.status!==403&&generationBatch?.tasks?.includes(task)){
+   setTimeout(()=>void cancelBatchTask(task),2000);
+  }
+ }
 }
 async function stopGenerationBatch(){
- if(!generationBatch?.running)return;
- generationBatch.running=false;generationBatch.queue=[];generationBatch.message='Останавливаем массовую генерацию…';saveGenerationBatch();renderBatchControls();
- if(activeJob?.batch){try{await api('/api/jobs/'+activeJob.id,{method:'DELETE'});}catch(e){toast(e.message);}return;}
- generationBatch.message=`Массовая генерация остановлена. Готово: ${generationBatch.completed}.`;renderBatchControls();toast(generationBatch.message);
+ const batch=generationBatch;
+ if(!batch?.running||batch.userStopped)return;
+ batch.userStopped=true;
+ pauseBatch(batch,'Остановка по запросу.');
+ updateBatchProgress(batch);
+ await Promise.all([...batch.tasks].map(cancelBatchTask));
+}
+async function pollBatchTask(batch,task){
+ if(!batch.tasks.includes(task))return;
+ const localJob=task.job;
+ let job;
+ try{job=await api('/api/jobs/'+localJob.id);}
+ catch(error){
+  if(error.status===404||error.status===403){
+   showJob(error.message,true,task.studentId);
+   finishBatchTask(batch,task,task.cancelRequested?'cancelled':'failed');
+  }else{
+   showJob('Связь с локальным сервером прервалась. Пробуем восстановить…',true,task.studentId);
+   setTimeout(()=>void pollBatchTask(batch,task),4000);
+  }
+  return;
+ }
+ if(job.status==='running'){
+  const name=job.providerName||localJob.providerName||providerName(localJob.provider);
+  const message=localJob.kind==='legend'&&job.stage?`${name} готовит легенду · этап ${job.stage}/2`:`${name} готовит ${localJob.kind==='legend'?'легенду':'резюме'}…`;
+  if(!task.cancelRequested)showJob(message,false,task.studentId);
+  setTimeout(()=>void pollBatchTask(batch,task),2000);
+  return;
+ }
+ if(task.cancelRequested||job.status==='cancelled'){
+  showJob('Генерация остановлена.',false,task.studentId);
+  finishBatchTask(batch,task,'cancelled');
+  return;
+ }
+ if(job.status!=='done'){
+  const message=localJob.kind==='legend'&&job.stage?`Этап ${job.stage}/2: ${job.message}`:job.message;
+  if(batchStoppedByProvider(job.errorCode))pauseBatch(batch,job.message);
+  showJob(message,true,task.studentId);
+  finishBatchTask(batch,task,'failed');
+  return;
+ }
+
+ task.phase='saving';
+ saveGenerationBatch();
+ const saved=batchSaveQueue.then(()=>commitBatchResult(task,job.result));
+ batchSaveQueue=saved.catch(()=>{});
+ try{await saved;}
+ catch(error){
+  showJob(error.message,true,task.studentId);
+  finishBatchTask(batch,task,task.cancelRequested?'cancelled':'failed');
+  return;
+ }
+ if(localJob.kind==='legend'){
+  if(task.cancelRequested){finishBatchTask(batch,task,'completed');return;}
+  queueBatchPublication(batch,task);
+  return;
+ }
+ showJob('Резюме готово. Проверь текст и вопросы ученику.',false,task.studentId);
+ if(batch.kind==='package'){
+  task.resumeSaved=true;
+  task.phase='next';
+  task.job=null;
+  task.requestId=null;
+  saveGenerationBatch();
+  await startBatchTask(batch,task);
+ }else finishBatchTask(batch,task,'completed');
+}
+async function commitBatchResult(task,result){
+ while(saving)await delay(50);
+ if(task.cancelRequested)throw Error('Генерация остановлена.');
+ const job=task.job,legend=job.kind==='legend';
+ const outputKey=legend?'legend':'result';
+ const signatureKey=legend?'legendSignature':'resultSignature';
+ const student=students.find(item=>item.id===task.studentId);
+ const stored=()=>savedStudents.find(item=>item.id===task.studentId);
+ const matchesResult=value=>value&&same(value[outputKey],result)&&value[signatureKey]===job.signature&&(!legend||value.legendReady===true);
+ if(matchesResult(student)&&matchesResult(stored()))return;
+ const outputChanged=job.beforeOutput!==undefined&&JSON.stringify(student?.[outputKey]??null)!==job.beforeOutput;
+ if(!student||outputChanged||generationSignature(student,job.kind)!==job.signature){
+  throw Error('Анкета или материал изменились во время генерации. Результат не записан.');
+ }
+ const patch={[outputKey]:result,[signatureKey]:job.signature};
+ if(legend)patch.legendReady=true;
+ const previous=Object.fromEntries(Object.keys(patch).map(key=>[key,student[key]]));
+ Object.assign(student,patch);
+ const saveError=await save({generationJobId:job.id});
+ if(!matchesResult(stored())||!matchesResult(students.find(item=>item.id===task.studentId))){
+  // Discard only this attempted edit, preserving concurrent changes already received from the server.
+  const local=students.find(item=>item.id===task.studentId);
+  if(local){
+   const remote=stored();
+   for(const key of Object.keys(patch))if(same(local[key],patch[key]))local[key]=remote?remote[key]:previous[key];
+  }
+  throw saveError||Error('Новая версия не сохранилась. Проверьте изменения в анкете.');
+ }
+ if(legend)currentLegendRulesVersion=result.rules_version||currentLegendRulesVersion;
+ else currentRulesVersion=result.rules_version||currentRulesVersion;
+ renderStudents();
+ renderReadiness();
+ renderResult();
+ const readyField=$('#formContent [data-field="legendReady"]');
+ if(readyField)readyField.checked=current().legendReady===true;
+}
+function queueBatchPublication(batch,task){
+ task.phase='publishing';
+ task.job=null;
+ task.requestId=null;
+ showJob('Легенда сохранена. В очереди на публикацию.',false,task.studentId);
+ saveGenerationBatch();
+ batchPublicationQueue=batchPublicationQueue.then(async()=>{
+  if(!batch.tasks.includes(task))return;
+  if(task.cancelRequested){
+   showJob('Легенда сохранена локально. Публикация остановлена.',false,task.studentId);
+   finishBatchTask(batch,task,'completed');
+   return;
+  }
+  if(task.publicationStarted){
+   batch.notionFailed++;
+   showJob('Легенда сохранена. Публикация прервана перезагрузкой вкладки. Проверьте страницу и карту в Notion.',true,task.studentId);
+   finishBatchTask(batch,task,'completed');
+   return;
+  }
+  task.publicationStarted=true;
+  saveGenerationBatch();
+  try{
+   await publishGeneratedLegend(task.studentId);
+   showJob('Легенда и карта готовы. Ссылка добавлена в Notion.',false,task.studentId);
+  }catch(error){
+   if(error.stage==='map'){
+    batch.mapFailed++;
+    showJob('Легенда отправлена в Notion, но карта не создана: '+error.message,true,task.studentId);
+   }else{
+    batch.notionFailed++;
+    showJob('Легенда готова, но Notion не обновлён: '+error.message,true,task.studentId);
+   }
+  }
+  finishBatchTask(batch,task,'completed');
+ }).catch(error=>{
+  batch.notionFailed++;
+  showJob(error.message,true,task.studentId);
+  finishBatchTask(batch,task,'completed');
+ });
+ // Sending one legend to Notion does not use a model slot.
+ void startNextGenerationBatch();
+}
+function restoreGenerationJobs(){
+ try{
+  generationBatch=JSON.parse(sessionStorage.getItem('rezumator:generation-batch'));
+  if(!generationBatch?.running)generationBatch=null;
+ }catch{generationBatch=null;}
+ try{activeJob=JSON.parse(sessionStorage.getItem('rezumator:job'));}
+ catch{activeJob=null;}
+ if(generationBatch){
+  const batch=generationBatch;
+  batch.tasks??=[];
+  batch.skipped??=0;
+  batch.cancelled??=0;
+  batch.notionFailed??=0;
+  batch.mapFailed??=0;
+  if(activeJob?.batch){
+   batch.tasks.push({studentId:activeJob.studentId,phase:'generating',job:activeJob});
+   activeJob=null;
+   sessionStorage.removeItem('rezumator:job');
+  }else if(batch.currentId&&!batch.tasks.length){
+   // Older tabs saved the shifted entry before receiving its server job ID.
+   showJob('Запуск задания не подтверждён. Проверьте анкету перед повторной генерацией.',true,batch.currentId);
+   batch.failed++;
+   pauseBatch(batch,'Не удалось восстановить прежнее задание.');
+  }
+  delete batch.currentId;
+  for(const task of [...batch.tasks]){
+   if(task.phase==='publishing')queueBatchPublication(batch,task);
+   else if(task.job?.id){
+    task.phase='generating';
+    if(task.cancelRequested)void cancelBatchTask(task);
+    void pollBatchTask(batch,task);
+   }else if(task.requestId)void recoverBatchStart(batch,task);
+   else void startBatchTask(batch,task);
+  }
+  void startNextGenerationBatch();
+ }
+ renderBatchControls();
+ renderReadiness();
+ if(activeJob)void pollJob();
 }
 
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -453,6 +775,7 @@ async function startNotionBatch(){
 if($('#generateMissing'))$('#generateMissing').onclick=()=>startGenerationBatch('missing');
 if($('#generateNotReady'))$('#generateNotReady').onclick=()=>startGenerationBatch('not_ready');
 if($('#generateLegends'))$('#generateLegends').onclick=()=>startGenerationBatch('not_ready','legend');
+if($('#generatePackages'))$('#generatePackages').onclick=()=>startGenerationBatch('missing','package');
 if($('#stopGenerationBatch'))$('#stopGenerationBatch').onclick=stopGenerationBatch;
 if($('#exportAllNotion'))$('#exportAllNotion').onclick=startNotionBatch;
 
@@ -621,12 +944,14 @@ function render(){renderStudents();$('#candidateHeading').textContent=current().
 async function upload(e){const file=e.target.files[0];if(!file)return;if(file.size>15000000){toast('PDF должен быть меньше 15 МБ');return;}const s=current();$('#uploadTitle').textContent='Извлекаем текст…';try{const r=await api('/api/pdf',{method:'POST',headers:{'Content-Type':'application/pdf'},body:file});s.resume=r.text;s.pdfName=file.name;scheduleSave();if(selected===s.id){renderForm();renderReadiness();updateStale();}toast(`PDF прочитан: ${r.pages} стр.`);}catch(err){toast(err.message);if(selected===s.id)renderForm();}}
 function renderJobStatus(){
  const message=jobMessages.get(selected);
+ const ownBatchTask=generationBatch?.tasks?.find(task=>task.studentId===selected);
  const ownJob=activeJob?.studentId===selected;
- const status=message||(ownJob?{text:activeJob.kind==='legend'?'Codex готовит легенду…':'Codex готовит резюме…',error:false}:null);
+ const status=message||(ownBatchTask?{text:ownBatchTask.phase==='publishing'?'Публикуем легенду…':'Материал в обработке…',error:false}:null)||(ownJob?{text:activeJob.kind==='legend'?'Codex готовит легенду…':'Codex готовит резюме…',error:false}:null);
  $('#jobStatus').textContent=status?.text||'';
  $('#jobStatus').classList.toggle('hidden',!status);
  $('#jobStatus').classList.toggle('error',Boolean(status?.error));
- $('#cancel').classList.toggle('hidden',!ownJob);
+ $('#cancel').classList.toggle('hidden',!ownJob&&!ownBatchTask);
+ $('#cancel').disabled=Boolean(ownBatchTask&&(!ownBatchTask.job?.id||ownBatchTask.phase!=='generating'||ownBatchTask.cancelRequested));
 }
 function showJob(text,error=false,studentId=activeJob?.studentId||startingStudentId||selected){jobMessages.set(studentId,{text,error});renderJobStatus();}
 async function pollJob(){
@@ -634,23 +959,22 @@ async function pollJob(){
  try{
   const j=await api('/api/jobs/'+localJob.id);if(!activeJob||activeJob.id!==j.id)return;
   if(j.status==='running'){const name=j.providerName||localJob.providerName||providerName(localJob.provider);showJob(localJob.kind==='legend'?`${name} раскрывает проекты, личный вклад и нагрузки…`:`${name} готовит резюме и проверяет параметры…`,false,localJob.studentId);setTimeout(pollJob,2000);return;}
-  let success=false,notionError=null,mapError=null;
+  let notionError=null,mapError=null;
   if(j.status==='done'){
    const s=students.find(x=>x.id===localJob.studentId);
-   if(s){if(localJob.kind==='legend'){s.legend=j.result;s.legendSignature=localJob.signature;s.legendReady=true;currentLegendRulesVersion=j.result.rules_version||currentLegendRulesVersion;}else{s.result=j.result;s.resultSignature=localJob.signature;currentRulesVersion=j.result.rules_version||currentRulesVersion;}scheduleSave();if(localJob.batch||localJob.kind==='legend')await save();success=true;
+   if(s){if(localJob.kind==='legend'){s.legend=j.result;s.legendSignature=localJob.signature;s.legendReady=true;currentLegendRulesVersion=j.result.rules_version||currentLegendRulesVersion;}else{s.result=j.result;s.resultSignature=localJob.signature;currentRulesVersion=j.result.rules_version||currentRulesVersion;}scheduleSave();if(localJob.kind==='legend')await save();
     if(localJob.kind==='legend')try{
      const stored=savedStudents.find(x=>x.id===s.id);
      if(!stored?.legendReady||!same(stored.legend,s.legend))throw Error('Сначала дождитесь сохранения новой легенды на компьютере.');
      await publishGeneratedLegend(s.id);
-    }catch(e){const field=e.stage==='map'?'mapFailed':'notionFailed';if(e.stage==='map')mapError=e.message;else notionError=e.message;if(localJob.batch&&generationBatch)generationBatch[field]=(generationBatch[field]||0)+1;}
+    }catch(e){if(e.stage==='map')mapError=e.message;else notionError=e.message;}
    }
    const message=localJob.kind==='legend'?(notionError?'Легенда готова, но Notion не обновлён: '+notionError:mapError?'Легенда готова и отправлена в Notion, но карта не создана: '+mapError:'Легенда и карта готовы. Ссылка добавлена в Notion. Проверь рассказ и предложенные детали.'):'Резюме готово. Проверь текст и вопросы ученику.';
    showJob(message,Boolean(notionError||mapError),localJob.studentId);toast(notionError||mapError?message:localJob.kind==='legend'?'Легенда и карта готовы в Notion':'Резюме готово');
   }else showJob(j.status==='error'&&localJob.kind==='legend'&&j.stage?`Этап ${j.stage}/2: ${j.message}`:j.message,j.status==='error',localJob.studentId);
   activeJob=null;sessionStorage.removeItem('rezumator:job');$('#cancel').classList.add('hidden');renderStudents();renderReadiness();renderResult();
   const readyField=$('#formContent [data-field="legendReady"]');if(readyField)readyField.checked=current().legendReady===true;
-  if(localJob.batch)advanceGenerationBatch(success);
- }catch(e){if(e.status===404||e.status===403){showJob(e.message,true,localJob.studentId);activeJob=null;sessionStorage.removeItem('rezumator:job');$('#cancel').classList.add('hidden');renderReadiness();renderBatchControls();if(localJob.batch)advanceGenerationBatch(false);}else{showJob('Связь с локальным сервером прервалась. Пробуем восстановить…',true,localJob.studentId);setTimeout(pollJob,4000);}}
+ }catch(e){if(e.status===404||e.status===403){showJob(e.message,true,localJob.studentId);activeJob=null;sessionStorage.removeItem('rezumator:job');$('#cancel').classList.add('hidden');renderReadiness();renderBatchControls();}else{showJob('Связь с локальным сервером прервалась. Пробуем восстановить…',true,localJob.studentId);setTimeout(pollJob,4000);}}
 }
 $('#generate').onclick=async()=>{
  if(activeJob||generationStarting||generationBatch?.running||notionBatch?.running)return;
@@ -661,7 +985,15 @@ $('#generate').onclick=async()=>{
   sessionStorage.setItem('rezumator:job',JSON.stringify(activeJob));renderJobStatus();renderBatchControls();setTimeout(pollJob,1200);
  }catch(e){showJob(e.message,true,s.id);}finally{generationStarting=false;startingStudentId=null;renderReadiness();renderBatchControls();}
 };
-$('#cancel').onclick=async()=>{const job=activeJob;if(job&&job.studentId===selected)try{if(job.batch&&generationBatch){generationBatch.running=false;generationBatch.queue=[];generationBatch.message='Останавливаем массовую генерацию…';saveGenerationBatch();renderBatchControls();}await api('/api/jobs/'+job.id,{method:'DELETE'});showJob('Останавливаем генерацию…',false,job.studentId);}catch(e){toast(e.message);}};
+$('#cancel').onclick=async()=>{
+ const task=generationBatch?.tasks?.find(item=>item.studentId===selected);
+ if(task){await cancelBatchTask(task);return;}
+ const job=activeJob;
+ if(job&&job.studentId===selected)try{
+  await api('/api/jobs/'+job.id,{method:'DELETE'});
+  showJob('Останавливаем генерацию…',false,job.studentId);
+ }catch(error){toast(error.message);}
+};
 $('#addStudent').onclick=()=>{const s={...structuredClone(blank),id:'s_'+crypto.randomUUID().replaceAll('-','')};students.push(s);selected=s.id;tab='questionnaire';setTab();scheduleSave();render();};
 function setTab(){$$('.tab').forEach(b=>{const on=b.dataset.tab===tab;b.classList.toggle('active',on);b.setAttribute('aria-selected',String(on));});}
 function $$(s){return [...document.querySelectorAll(s)];}
@@ -670,7 +1002,7 @@ $$('.result-tab').forEach(b=>{
  b.onclick=()=>{resultView=b.dataset.resultView;renderResult();};
  b.onkeydown=e=>{const list=$$('.result-tab'),i=list.indexOf(b);let n;if(e.key==='ArrowRight')n=(i+1)%list.length;else if(e.key==='ArrowLeft')n=(i+list.length-1)%list.length;else if(e.key==='Home')n=0;else if(e.key==='End')n=list.length-1;else return;e.preventDefault();list[n].focus();list[n].click();};
 });
-async function init(){try{token=(await(await fetch('/api/session')).json()).token;students=(await api('/api/state')).map(s=>({...structuredClone(blank),...s}));savedStudents=structuredClone(students);loaded=true;startStateSync();if(!students.length)students=[{...structuredClone(blank),id:'s_new'}];selected=localStorage.getItem('rezumator:selected')||students[0].id;if(!students.some(s=>s.id===selected))selected=students[0].id;render();refreshNotion();refreshDrive();$('#saveStatus').textContent='Сохранение на компьютере';const status=await api('/api/status');connected=status.connected;if(status.desktop)initDesktopAccount(status);loadModels();currentRulesVersion=status.rules_version||'';currentLegendRulesVersion=status.legend_rules_version||'';updateStale();$('#account').textContent=status.message;$('#account').classList.toggle('connected',connected);renderReadiness();try{generationBatch=JSON.parse(sessionStorage.getItem('rezumator:generation-batch'));if(!generationBatch?.running)generationBatch=null;}catch{generationBatch=null;}try{activeJob=JSON.parse(sessionStorage.getItem('rezumator:job'));}catch{}renderBatchControls();if(activeJob){$('#cancel').classList.remove('hidden');renderReadiness();pollJob();}else if(generationBatch?.running)startNextGenerationBatch();}catch(e){toast(e.message);$('#saveStatus').textContent='Не удалось загрузить анкеты';}}
+async function init(){try{token=(await(await fetch('/api/session')).json()).token;students=(await api('/api/state')).map(s=>({...structuredClone(blank),...s}));savedStudents=structuredClone(students);loaded=true;startStateSync();if(!students.length)students=[{...structuredClone(blank),id:'s_new'}];selected=localStorage.getItem('rezumator:selected')||students[0].id;if(!students.some(s=>s.id===selected))selected=students[0].id;render();refreshNotion();refreshDrive();$('#saveStatus').textContent='Сохранение на компьютере';const status=await api('/api/status');connected=status.connected;if(status.desktop)initDesktopAccount(status);loadModels();currentRulesVersion=status.rules_version||'';currentLegendRulesVersion=status.legend_rules_version||'';updateStale();$('#account').textContent=status.message;$('#account').classList.toggle('connected',connected);renderReadiness();generationLimit=Number.isInteger(status.generation_limit)&&status.generation_limit>0?status.generation_limit:1;restoreGenerationJobs();}catch(e){toast(e.message);$('#saveStatus').textContent='Не удалось загрузить анкеты';}}
 
 let loginPoll=null;
 function showDesktopAccount(status){
@@ -689,7 +1021,7 @@ function initDesktopAccount(status){
   const deadline=Date.now()+6000;
   while(saving&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,100));
   await save();
-  return {saved:loaded&&!saving&&!studentChanges(savedStudents,students).length,busy:!!activeJob||generationStarting||window.rezumatorConnectionsBusy||driveBusy||Object.values(notionEntries).some(e=>['creating','updating'].includes(e.status))};
+  return {saved:loaded&&!saving&&!studentChanges(savedStudents,students).length,busy:!!activeJob||generationStarting||generationBatch?.running||!!autoNotionStudentId||window.rezumatorConnectionsBusy||driveBusy||Object.values(notionEntries).some(e=>['creating','updating'].includes(e.status))};
  };
  $('#desktopAccount').classList.remove('hidden');showDesktopAccount(status);
  $('#loginChatGPT').onclick=async()=>{

@@ -70,7 +70,7 @@ export class ModelSettings{
   });
   this.queue=transaction;await transaction;
  }
- async validatedSnapshot(){const provider=this.value.provider;const models=await this.models(provider,true);const value=this.snapshot();return {...value,...validateModelSettings(value,models)};}
+ async validatedSnapshot(){const provider=this.value.provider;const models=await this.models(provider,true);const value=this.snapshot(provider);return {...value,...validateModelSettings(value,models)};}
  async save(value,before){
   const provider=validateProvider(value?.provider||'openai');
   const validated={provider,...validateModelSettings(value,await this.models(provider))};

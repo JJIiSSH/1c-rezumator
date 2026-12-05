@@ -2,7 +2,7 @@ import {createHash,randomUUID} from 'node:crypto';
 export const sheetId=process.env.REZUMATOR_SHEET_ID||'';
 export const sheetUrl=sheetId?`https://docs.google.com/spreadsheets/d/${sheetId}/edit#gid=0`:"";
 export const fieldLabels={telegram:'Telegram',age:'Возраст',github:'GitHub',location:'Место проживания',urgent:'Срочность',sourceUrl:'Ссылка на прежнее резюме',project:'О проекте',tasks:'Что делал ученик',complex:'Сложные задачи',resume:'Текст прежнего резюме',pdfName:'Файл резюме',name:'Имя'};
-export const telegramKey=value=>String(value||'').trim().replace(/^https?:\/\/(?:www\.)?t\.me\//i,'').replace(/^@/,'').replace(/\/$/,'').toLowerCase();
+export const telegramKey=value=>String(value||'').trim().replace(/^(?:https?:\/\/)?(?:www\.)?t\.me\//i,'').replace(/^@/,'').replace(/\/$/,'').toLowerCase();
 const empty=value=>value==null||typeof value==='string'&&(!value.trim()||/^(нет[у]?|ничего|нет проектов|проектов нет|аккаунта нету|[-—.\s]+)$/i.test(value.trim()));
 const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 export function extractCandidateName(text){
@@ -14,17 +14,18 @@ export function extractCandidateName(text){
  return '';
 }
 export function parseSheet(values){
- const headers=values[0]||[];
- const patterns={telegram:/^telegram$/i,urgent:/мне нужно резюме/i,location:/где вы.*живете/i,sourceUrl:/ваше резюме.*pdf/i,age:/ваш возраст/i,github:/ник на github/i,project:/опишите коротко/i,tasks:/какими.*задачами/i,complex:/самые интересные|сложные.*задач/i};
+ const headers=(values[0]||[]).map(h=>String(h).replace(/\s+/g,' ').trim());
+ const patterns={telegram:/^(?:telegram|телеграм(?:м)?(?:а|е)?)$|(?:ник|аккаунт|имя пользователя).*(?:телеграм|telegram)/i,urgent:/мне нужно резюме/i,location:/где вы.*живете/i,sourceUrl:/ваше резюме.*pdf/i,age:/ваш возраст/i,github:/ник на github/i,project:/опишите коротко/i,tasks:/какими.*задачами/i,complex:/самые интересные|сложные.*задач/i};
  const columns=Object.fromEntries(Object.entries(patterns).map(([k,re])=>[k,headers.findIndex(h=>re.test(String(h)))]));
- if(Object.values(columns).some(i=>i<0))throw Error('Структура Google-таблицы изменилась: не найдены обязательные заголовки. Анкеты не изменены.');
+ if(columns.telegram<0)throw Error('Структура Google-таблицы изменилась: не найден заголовок Telegram или вопрос о нике в телеграмме. Анкеты не изменены.');
  const timeColumn=headers.findIndex(h=>/отметка времени/i.test(String(h)));
- const rows=new Map();const warnings=[];
+ const rows=new Map();const missing=Object.keys(columns).filter(k=>columns[k]<0);const warnings=missing.length?[`В таблице нет полей: ${missing.map(k=>fieldLabels[k]).join(', ')}. Сохранённые значения этих полей не изменены.`]:[];
  values.slice(1).forEach((row,index)=>{
   if(!row.some(v=>String(v).trim()))return;
   const key=telegramKey(row[columns.telegram]);
   if(!/^[a-z0-9_]{5,32}$/.test(key)){warnings.push(`Строка ${index+2}: проверьте Telegram, строка пропущена.`);return;}
   const fields={};for(const [field,col]of Object.entries(columns)){
+   if(col<0)continue;
    let value=String(row[col]??'').trim();
    if(field==='telegram')value='@'+key;
    else if(field==='urgent'){if(!value)continue;if(!/^(да|нет)(?:\s|,|$)/i.test(value)){warnings.push(`Строка ${index+2}: не распознана срочность.`);continue;}value=/^да/i.test(value);}

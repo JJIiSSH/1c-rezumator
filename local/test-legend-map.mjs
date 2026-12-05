@@ -7,6 +7,19 @@ import {createLegendMap,encodeScene,decodeScene,publishScene,mapSource,mapHash} 
 import {LegendMaps,mapNotionBlock,notionLegend,oldMapBlock} from './legend-map-export.mjs';
 const source='## Рассказ о себе\n\nРаботаю в 1С:Управление торговлей 11.5.\n\n## Опорные кейсы\n\n### Обмен заказами\n\nУскорил проверку заказов с 12 до 5 минут.\n\n## Факапы в тесте\n\n### Дубли в тестовой базе\n\nПроверил повторную загрузку в тесте.\n\n## Вопросы и ответы\n\n### Что проверяли?\n\nПовторную обработку.';
 const student={id:'student-a',name:'Иван'},scene=createLegendMap({name:student.name,source,notionUrl:'https://app.notion.com/p/page-a'});
+test('Notion rich-text wrappers do not become map labels or alter technical content',()=>{
+ const rich='## Стек\n<p>ERP 2.5 и HTTP</p>\n## Опорные кейсы\n<quote>\n### Обмен\n<b>Результат:</b> <i>100 складских отгрузок, каждые 5 минут.</i>\n<p />\n</quote>\nПроверка: количество < 0; @icefrost\\_v3.';
+ const cleaned=mapSource(rich);assert(!/<\/?(?:b|i|p|quote)\b/.test(cleaned));assert(cleaned.includes('количество < 0; @icefrost_v3'));assert(cleaned.includes('100 складских отгрузок, каждые 5 минут.'));
+ const text=createLegendMap({name:'Андрей',source:rich}).elements.filter(e=>e.type==='text').map(e=>e.text).join('\n');assert(!/<\/?(?:b|i|p|quote)\b/.test(text));assert(text.includes('Результат'));assert(text.includes('100 складских отгрузок'));
+});
+test('Notion code formatting keeps 1C annotations readable and gives the same source hash',()=>{
+ const rich='## Стек\n\nОбработчик <code class="language-1c">&После</code>; количество < 0; 200 пользователей.';
+ const plain='## Стек\n\nОбработчик `&После`; количество < 0; 200 пользователей.';
+ assert.equal(mapSource(rich),mapSource(plain));
+ assert.equal(mapHash('Елена',rich),mapHash('Елена',plain));
+ const text=createLegendMap({name:'Елена',source:rich}).elements.filter(e=>e.type==='text').map(e=>e.text).join('\n').replace(/\s+/g,' ');
+ assert(!/<\/?code\b/i.test(text));assert(text.includes('&После'));assert(text.includes('< 0'));assert(text.includes('200 пользователей'));
+});
 function backend(){let payload,posts=0;return {get posts(){return posts;},fetch:async(url,args={})=>{if(args.method==='POST'){posts++;payload=Buffer.from(args.body);return {ok:true,json:async()=>({id:'scene-id'})};}return {ok:true,arrayBuffer:async()=>payload};}};}
 function notion(){let content='# Резюме\n\nНЕ ИЗМЕНЯТЬ РЕЗЮМЕ\n\n# Легенда для собеседования\n\n'+source;let writes=0;return {workspace:{id:'workspace'},busy:false,entries:{'student-a':{pageId:'page-a',url:'https://app.notion.com/p/page-a'}},get content(){return content;},get writes(){return writes;},edit(text){content=text;},client:{fetchPage:async()=>({metadata:{type:'page'},text:content}),insertPageContent:async(id,block)=>{writes++;content+='\n\n'+block;},rawCallChecked:async(tool,args)=>{writes++;const {old_str,new_str}=args.content_updates[0];content=content.replace(old_str,new_str);}}};}
 async function finish(maps){for(let n=0;n<100&&maps.busy;n++)await new Promise(r=>setTimeout(r,5));assert.equal(maps.busy,false);}

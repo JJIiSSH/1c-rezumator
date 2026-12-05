@@ -24,6 +24,20 @@ export function studentsWithoutReadyLegend(students){
  return (students||[]).filter(batchLegendEligible);
 }
 
+export function batchPackageStage(student){
+ if(batchResumeEligible(student))return 'resume';
+ if(text(student?.result?.resume_text)&&!text(student.legend?.legend_text))return 'legend';
+ return null;
+}
+
+export function batchPackageEligible(student){
+ return batchPackageStage(student)!==null;
+}
+
+export function studentsMissingPackage(students){
+ return (students||[]).filter(batchPackageEligible);
+}
+
 export function notionEntryPreventsDuplicate(entry){
  return Boolean(entry&&(entry.pageId||['done','creating','uncertain','updating','update_error'].includes(entry.status)));
 }

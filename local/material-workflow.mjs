@@ -1,13 +1,26 @@
 import {assertReadyLegend} from './legend-content.mjs';
 import {buildPrompt,buildLegendPlanPrompt,buildLegendReviewPrompt,parseResult,parseLegendResult} from './engine.mjs';
 import {parseLegendPlan} from './legend-plan.mjs';
-import {finalizeResumeChronology} from './resume-chronology.mjs';
+import {finalizeResumeChronology,resumePeriods} from './resume-chronology.mjs';
+
+const excludedEmployer=/(?:^|[^\p{L}\p{N}])(?:техно[\s-]*снаб|софт[\s-]*баланс|кодерлайн|кондерлайн|инфо[\s-]*софт|подружка|снежная\s+королева)(?![\p{L}\p{N}])/iu;
+
+function assertAllowedEmployers(text){
+ const {lines,periods}=resumePeriods(text);
+ for(const {line} of periods){
+  // The company and role are the last two non-empty lines before the dates.
+  const heading=lines.slice(0,line).filter(value=>value.trim()).slice(-2);
+  if(heading.some(value=>excludedEmployer.test(value)))throw Error('Модель указала исключённого работодателя. Повторите генерацию.');
+ }
+}
 
 export async function produceMaterial({student,rules,kind,run,onStage=()=>{},isCancelled=()=>false}){
  const ensureRunning=()=>{if(isCancelled())throw Error('Генерация остановлена');};
  if(kind!=='legend'){
   ensureRunning();const response=await run('resume',buildPrompt(student,rules));ensureRunning();
-  return {...finalizeResumeChronology(parseResult(response.text),student),...(response.usage?{usage:response.usage}:{})};
+  const result=finalizeResumeChronology(parseResult(response.text),student);
+  assertAllowedEmployers(result.resume_text);
+  return {...result,...(response.usage?{usage:response.usage}:{})};
  }
  ensureRunning();onStage(1,'Этап 1/2: собираем профиль и карточки кейсов…');
  const draft=await run('legend-plan',buildLegendPlanPrompt(student,rules));ensureRunning();

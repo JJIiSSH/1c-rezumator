@@ -5,7 +5,7 @@ import {legendBlocks} from './legend-format.mjs';
 
 export const MAP_VERSION=2;
 const hash=text=>createHash('sha256').update(text).digest('hex');
-const clean=text=>String(text).replace(/\s*\{color="[^"]+"\}/g,'').replace(/\\([\\*~`$\[\]<>{}|^])/g,'$1').replace(/\*\*|`/g,'').replace(/<br\s*\/?\s*>/gi,'\n');
+const clean=text=>String(text).replace(/\s*\{color="[^"]+"\}/g,'').replace(/\\([\\*~`$\[\]<>{}|^_])/g,'$1').replace(/\*\*|`/g,'').replace(/<br\s*\/?\s*>/gi,'\n').replace(/<\/?(?:b|strong|i|em|p|quote|code)(?:\s[^>]*)?\s*\/?>/gi,'');
 export function mapSource(text){
  return String(text||'').replace(/\r\n?/g,'\n').split('\n').filter(line=>!/^\s*<\/?(?:columns|column|callout|empty-block|table_of_contents)\b/.test(line)).map(line=>clean(line.trim())).join('\n').trim();
 }

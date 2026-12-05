@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
-import {batchResumeEligible,hasCandidateData,studentsMissingResume,studentsWithoutReadyResume,notionEntryPreventsDuplicate,studentsPendingNotion} from './batch-operations.mjs';
+import {randomUUID} from 'node:crypto';
+import {inputSignature,legendSignature} from './engine.mjs';
+import {same,studentChanges} from './state-sync.mjs';
+import {batchLegendEligible,batchResumeEligible,batchPackageStage,hasCandidateData,studentsMissingPackage,studentsMissingResume,studentsWithoutReadyLegend,studentsWithoutReadyResume,notionEntryPreventsDuplicate,studentsPendingNotion} from './batch-operations.mjs';
 
 const student=(id,extra={})=>({id,jobs:[],name:'Ученик '+id,result:null,...extra});
 
@@ -37,19 +40,15 @@ test('Массовый экспорт Notion пропускает существ
  assert.deepEqual(studentsPendingNotion(students,entries).map(s=>s.id),['new','error']);
 });
 
-test('Сбой подключения при запуске останавливает очередь после первой попытки',async()=>{
- const source=await readFile(new URL('./public/app.js',import.meta.url),'utf8');
- const runner=source.slice(source.indexOf('async function startNextGenerationBatch(){'),source.indexOf('async function startGenerationBatch('));
- let attempts=0;
- const noop=()=>{};
- const context={generationBatch:{running:true,mode:'not_ready',queue:['a','b','c'],total:3,completed:0,failed:0},students:['a','b','c'].map(id=>student(id)),activeJob:null,generationStarting:false,startingStudentId:null,generationSettings:{provider:'openai'},batchResumeEligible,structuredClone,signature:noop,providerName:()=> 'ChatGPT',saveGenerationBatch:noop,renderBatchControls:noop,renderReadiness:noop,showJob:noop,toast:noop,api:async()=>{attempts++;throw Error('Связь с подключением Codex прервалась.');}};
- vm.createContext(context);await vm.runInContext(runner+'\nstartNextGenerationBatch()',context);
- assert.equal(attempts,1);
- assert.equal(context.generationBatch.running,false);
- assert.equal(context.generationStarting,false);
- assert.equal(context.generationBatch.failed,0);
- assert.deepEqual(context.generationBatch.queue,['a','b','c']);
- assert.match(context.generationBatch.message,/Очередь остановлена/);
+test('Комплект достраивает отсутствующие тексты независимо от галочек готовности',()=>{
+ const blank=student('blank',{name:''});
+ const onlyResume=student('only-resume',{result:{resume_text:'Резюме'},legendReady:true});
+ const onlyLegend=student('only-legend',{legend:{legend_text:'Рассказ'}});
+ const full=student('full',{result:{resume_text:'Резюме'},legend:{legend_text:'Рассказ'},legendReady:false});
+ assert.deepEqual(studentsMissingPackage([blank,onlyResume,full,onlyLegend]).map(s=>s.id),['only-resume','only-legend']);
+ assert.equal(batchPackageStage(onlyResume),'legend');
+ assert.equal(batchPackageStage(onlyLegend),'resume');
+ assert.equal(batchPackageStage(full),null);
 });
 
 test('Очередь легенд требует резюме, включает старые легенды без галочки и пропускает готовые',async()=>{
@@ -58,37 +57,6 @@ test('Очередь легенд требует резюме, включает 
  assert.deepEqual(studentsWithoutReadyLegend(values).map(s=>s.id),['new','old']);
  assert.equal(batchLegendEligible(null),false);values[3].legendReady=true;assert.equal(batchLegendEligible(values[3]),false);
 });
-
-test('Очередь легенд берёт актуальное резюме и отменяет запуск, если нажали стоп до ответа сервера',async()=>{
- const {batchLegendEligible}=await import('./batch-operations.mjs');
- const {legendSignature}=await import('./engine.mjs');
- const source=await readFile(new URL('./public/app.js',import.meta.url),'utf8');
- const runner=source.slice(source.indexOf('async function startNextGenerationBatch(){'),source.indexOf('async function startGenerationBatch('));
- const values=[student('skip',{result:{resume_text:'Есть'},legendReady:true}),student('target',{result:{resume_text:'Ручная правка текущего резюме'},legendReady:false})];
- const calls=[],noop=()=>{};
- const context={generationBatch:{running:true,kind:'legend',mode:'not_ready',queue:['skip','target'],total:2,completed:0,failed:0},students:values,activeJob:null,generationStarting:false,startingStudentId:null,generationSettings:{provider:'openai'},batchLegendEligible,batchResumeEligible,structuredClone,legendSignature,signature:noop,providerName:()=> 'ChatGPT',saveGenerationBatch:noop,renderBatchControls:noop,renderReadiness:noop,renderJobStatus:noop,showJob:noop,toast:noop,setTimeout:noop,pollJob:noop,sessionStorage:{setItem:noop},api:async(url,options)=>{calls.push({url,options});if(options.method==='POST'){context.generationBatch.running=false;context.generationBatch.queue=[];return {id:'job-legend',kind:'legend'};}return {status:'cancelled'};}};
- vm.createContext(context);await vm.runInContext(runner+'\nstartNextGenerationBatch()',context);
- assert.deepEqual(calls.map(c=>c.url),['/api/legend/generate','/api/jobs/job-legend']);
- assert.equal(JSON.parse(calls[0].options.body).result.resume_text,values[1].result.resume_text);
- assert.equal(calls[1].options.method,'DELETE');assert.equal(context.activeJob.kind,'legend');assert.equal(context.activeJob.signature,legendSignature(values[1]));
- assert.equal(values[1].legendReady,false);assert.equal(context.generationStarting,false);
-});
-
-test('Только успешная легенда ставит галочку своему ученику; ошибка и отмена сохраняют старый результат',async()=>{
- const source=await readFile(new URL('./public/app.js',import.meta.url),'utf8');
- const poll=source.slice(source.indexOf('async function pollJob(){'),source.indexOf("$('#generate').onclick="));
- for(const scenario of ['done','error','cancelled','notion_error','map_error']){
-  const status=['notion_error','map_error'].includes(scenario)?'done':scenario;
-  const old={legend_text:'Старая легенда'},fresh={legend_text:'Новый рассказ',rules_version:'rules'};
-  const values=[student('target',{legend:old,legendReady:false,resumeReady:true}),student('selected',{legendReady:false})];
-  const noop=()=>{},saved=[],published=[];
-  const context={students:values,savedStudents:structuredClone(values),generationBatch:{running:true,notionFailed:0},same:(a,b)=>JSON.stringify(a)===JSON.stringify(b),publishGeneratedLegend:async id=>{published.push(id);assert.equal(context.savedStudents[0].legendReady,true);if(scenario==='notion_error')throw Error('Нет подключения Notion');if(scenario==='map_error')throw Object.assign(Error('Excalidraw недоступен'),{stage:'map'});},activeJob:{id:'job',studentId:'target',kind:'legend',signature:'stamp',batch:true},currentLegendRulesVersion:'',currentRulesVersion:'',sessionStorage:{removeItem:noop},$:()=>({classList:{add:noop}}),current:()=>values[1],api:async()=>({id:'job',status,result:status==='done'?fresh:null,message:'Остановлено'}),scheduleSave:noop,save:async()=>{saved.push(structuredClone(values));context.savedStudents=structuredClone(values);},showJob:noop,toast:noop,renderStudents:noop,renderReadiness:noop,renderResult:noop,renderBatchControls:noop,advanceGenerationBatch:success=>context.batchSuccess=success,setTimeout:noop};
-  vm.createContext(context);await vm.runInContext(poll+'\npollJob()',context);
-  assert.equal(values[0].legendReady,status==='done');assert.equal(values[0].legend,status==='done'?fresh:old);assert.equal(values[0].resumeReady,true);assert.equal(values[1].legendReady,false);
-  assert.equal(context.batchSuccess,status==='done');assert.equal(saved.length,status==='done'?1:0);if(status==='done')assert.equal(saved[0][0].legendReady,true);assert.deepEqual(published,status==='done'?['target']:[]);assert.equal(context.generationBatch.notionFailed,scenario==='notion_error'?1:0);assert.equal(context.generationBatch.mapFailed||0,scenario==='map_error'?1:0);
- }
-});
-
 
 test('Генерация публикует карту только после подтверждённой легенды в Notion',async()=>{
  const source=await readFile(new URL('./public/app.js',import.meta.url),'utf8');
@@ -121,15 +89,138 @@ test('Генерация публикует карту только после �
  }
 });
 
-test('Очередь не переходит к следующему ученику до завершения публикации карты',async()=>{
+async function batchHarness(values){
  const source=await readFile(new URL('./public/app.js',import.meta.url),'utf8');
- const poll=source.slice(source.indexOf('async function pollJob(){'),source.indexOf("$('#generate').onclick="));
- for(const batch of [false,true]){
-  const values=[student('target')],noop=()=>{};let release;
-  const publication=new Promise(resolve=>{release=resolve;});
-  const events=[],context={students:values,savedStudents:structuredClone(values),generationBatch:{running:true},same:(a,b)=>JSON.stringify(a)===JSON.stringify(b),publishGeneratedLegend:async()=>{events.push('publish');await publication;events.push('map-confirmed');},activeJob:{id:'job',studentId:'target',kind:'legend',signature:'stamp',batch},currentLegendRulesVersion:'',currentRulesVersion:'',sessionStorage:{removeItem:noop},$:()=>({classList:{add:noop}}),current:()=>values[0],api:async()=>({id:'job',status:'done',result:{legend_text:'Текст'}}),scheduleSave:noop,save:async()=>{context.savedStudents=structuredClone(values);events.push('saved');},showJob:noop,toast:noop,renderStudents:noop,renderReadiness:noop,renderResult:noop,renderBatchControls:noop,advanceGenerationBatch:()=>events.push('advance'),setTimeout:noop};
-  vm.createContext(context);const pending=vm.runInContext(poll+'\npollJob()',context);
-  await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(events,['saved','publish']);assert.equal(context.activeJob.id,'job');assert.equal(values[0].legendReady,true);
-  release();await pending;assert.deepEqual(events,batch?['saved','publish','map-confirmed','advance']:['saved','publish','map-confirmed']);assert.equal(context.activeJob,null);
+ const scheduler=source.slice(source.indexOf('function saveGenerationBatch(){'),source.indexOf('const delay=ms=>'));
+ const jobs=new Map(),starts=[],cancellations=[],publications=[],timers=[];
+ const noop=()=>{},elements=new Map(),storage=new Map();
+ const ctx={
+  students:structuredClone(values),savedStudents:structuredClone(values),generationLimit:3,
+  activeJob:null,generationBatch:null,notionBatch:null,generationStarting:false,saving:false,
+  generationSettings:{provider:'openai'},currentRulesVersion:'',currentLegendRulesVersion:'',
+  batchSaveQueue:Promise.resolve(),batchPublicationQueue:Promise.resolve(),notionEntries:{},
+  batchLegendEligible,batchResumeEligible,batchPackageStage,studentsMissingPackage,studentsMissingResume,
+  studentsWithoutReadyLegend,studentsWithoutReadyResume,studentsPendingNotion,studentChanges,
+  structuredClone,signature:inputSignature,legendSignature,same,crypto:{randomUUID},
+  providerName:()=> 'ChatGPT',showJob:noop,toast:noop,renderReadiness:noop,renderStudents:noop,
+  renderResult:noop,renderNotion:noop,renderJobStatus:noop,replaceLocalState:next=>{ctx.students=next;},
+  current:()=>ctx.students[0],sessionStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
+  $:name=>{if(!elements.has(name))elements.set(name,{classList:{toggle:noop,add:noop,remove:noop}});return elements.get(name);},
+  delay:async()=>{},scheduleSave:noop,
+  save:async()=>{ctx.savedStudents=structuredClone(ctx.students);},
+  setTimeout:(fn)=>{timers.push(fn);return timers.length;},clearTimeout:noop,
+  publishGeneratedLegend:async id=>{publications.push(id);},
+  api:async(url,options)=>{
+   if(url==='/api/state')return structuredClone(ctx.savedStudents);
+   if(url==='/api/state/changes'){
+    for(const {id,fields} of JSON.parse(options.body)){
+     const saved=ctx.savedStudents.find(item=>item.id===id);
+     for(const [field,{value}] of Object.entries(fields))saved[field]=value;
+    }
+    return {students:structuredClone(ctx.savedStudents),conflicts:[]};
+   }
+   if(url==='/api/generate'||url==='/api/legend/generate'){
+    const input=JSON.parse(options.body),kind=url.includes('legend')?'legend':'resume';
+    const job={id:kind+'-'+input.id,kind,studentId:input.id,status:'running'};
+    starts.push({kind,input});jobs.set(job.id,job);
+    return job;
+   }
+   const id=url.split('/').at(-1),job=jobs.get(id);
+   assert(job,'Unexpected API request: '+url);
+   if(options?.method==='DELETE'){cancellations.push(id);job.status='cancelled';}
+   return job;
+  }
+ };
+ vm.createContext(ctx);
+ vm.runInContext(scheduler,ctx);
+ async function tick(){
+  const scheduled=timers.splice(0);
+  for(const fn of scheduled)fn();
+  await new Promise(resolve=>setImmediate(resolve));
  }
+ return {ctx,jobs,starts,cancellations,publications,tick,timers};
+}
+
+test('Комплект запускает до трёх разных учеников и передаёт сохранённое резюме в легенду',async()=>{
+ const {ctx,jobs,starts,publications,tick}=await batchHarness([
+  student('a'),student('b',{result:{resume_text:'Ручное резюме Б'}}),student('c'),student('d'),
+  student('done',{result:{resume_text:'Есть'},legend:{legend_text:'Есть'}})
+ ]);
+ await ctx.startGenerationBatch('missing','package');
+ assert.deepEqual(starts.map(({kind,input})=>[kind,input.id]),[['resume','a'],['legend','b'],['resume','c']]);
+ assert.equal(starts[1].input.result.resume_text,'Ручное резюме Б');
+ Object.assign(jobs.get('resume-a'),{status:'done',result:{resume_text:'Сохранённое резюме А'}});
+ await tick();
+ assert.equal(starts[3]?.input.result.resume_text,'Сохранённое резюме А');
+ assert.equal(starts[3]?.kind,'legend');
+ assert.equal(ctx.savedStudents[0].result.resume_text,'Сохранённое резюме А');
+ assert.equal(starts.some(({input})=>input.id==='d'),false);
+ Object.assign(jobs.get('legend-b'),{status:'done',result:{legend_text:'Рассказ Б'}});
+ await tick();
+ assert.deepEqual(publications,['b']);
+ assert.equal(ctx.savedStudents[1].legendReady,true);
+ assert.equal(starts[4]?.input.id,'d');
+ assert.equal(starts.some(({input})=>input.id==='done'),false);
+});
+
+test('Остановка очереди отменяет все активные задания и сохраняет предыдущий результат',async()=>{
+ const original={resume_text:'Ручной текст'};
+ const {ctx,starts,cancellations,tick}=await batchHarness([student('a',{result:original}),student('b'),student('c'),student('d')]);
+ await ctx.startGenerationBatch('not_ready','resume');
+ await ctx.stopGenerationBatch();
+ await tick();
+ assert.deepEqual(cancellations.toSorted(),['resume-a','resume-b','resume-c']);
+ assert.equal(starts.length,3);
+ assert.equal(ctx.generationBatch.running,false);
+ assert.deepEqual(ctx.savedStudents[0].result,original);
+});
+
+test('При ограничении модели очередь сохраняет готовые результаты и перестаёт запускать новых учеников',async()=>{
+ const {ctx,jobs,starts,tick}=await batchHarness([student('a'),student('b'),student('c'),student('d')]);
+ await ctx.startGenerationBatch();
+ Object.assign(jobs.get('resume-a'),{status:'error',errorCode:'GENERATION_RATE_LIMIT',message:'Лимит частоты'});
+ Object.assign(jobs.get('resume-b'),{status:'done',result:{resume_text:'Готовое Б'}});
+ Object.assign(jobs.get('resume-c'),{status:'done',result:{resume_text:'Готовое В'}});
+ await tick();
+ assert.equal(ctx.generationBatch.running,false);
+ assert.equal(ctx.generationBatch.completed,2);
+ assert.equal(ctx.generationBatch.failed,1);
+ assert.equal(ctx.savedStudents[1].result.resume_text,'Готовое Б');
+ assert.equal(ctx.savedStudents[2].result.resume_text,'Готовое В');
+ assert.equal(starts.length,3);
+ assert.match(ctx.generationBatch.message,/Лимит частоты/);
+});
+
+
+test('Публикации идут последовательно, пока освободившиеся места занимают следующие ученики',async()=>{
+ const {ctx,jobs,starts,tick}=await batchHarness(['a','b','c','d','e'].map(id=>student(id,{result:{resume_text:'Готовое резюме'}})));
+ const publicationStarts=[];
+ let finishFirstPublication;
+ const firstPublication=new Promise(resolve=>{finishFirstPublication=resolve;});
+ ctx.publishGeneratedLegend=async id=>{
+  publicationStarts.push(id);
+  if(id==='a')await firstPublication;
+ };
+ await ctx.startGenerationBatch('missing','package');
+ for(const id of ['a','b'])Object.assign(jobs.get('legend-'+id),{status:'done',result:{legend_text:'Легенда '+id}});
+ await tick();
+ assert.deepEqual(publicationStarts,['a']);
+ assert.deepEqual(starts.map(({input})=>input.id),['a','b','c','d','e']);
+ finishFirstPublication();
+ await tick();
+ assert.deepEqual(publicationStarts,['a','b']);
+ assert.equal(ctx.generationBatch.completed,2);
+});
+
+test('Перезагрузка вкладки продолжает опрос заданий без повторного запуска',async()=>{
+ const {ctx,jobs,starts,tick,timers}=await batchHarness(['a','b','c','d'].map(id=>student(id)));
+ await ctx.startGenerationBatch();
+ timers.length=0;
+ ctx.generationBatch=null;
+ Object.assign(jobs.get('resume-b'),{status:'done',result:{resume_text:'Готовое Б'}});
+ ctx.restoreGenerationJobs();
+ await tick();
+ assert.deepEqual(starts.map(({input})=>input.id),['a','b','c','d']);
+ assert.equal(ctx.savedStudents[1].result.resume_text,'Готовое Б');
+ assert.equal(ctx.generationBatch.completed,1);
 });

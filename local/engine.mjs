@@ -1,9 +1,44 @@
 import {validateLegendPlan} from './legend-plan.mjs';
 export function useful(v){return typeof v==='string'&&v.trim().length>1&&!/^(нет[у]?|ничего|опыта нет|[-—.\s]+)$/i.test(v.trim());}
-function stableOffset(id){
+function stableHash(id){
  let hash=2166136261;
  for(const char of String(id||''))hash=Math.imul(hash^char.codePointAt(0),16777619)>>>0;
- return hash%7;
+ return hash;
+}
+const franchisePool=['ГЭНДАЛЬФ','1С:Апрель Софт','Микос','1С-Архитектор бизнеса','1С-Рарус'];
+const retailPool={
+ 'Галамарт':'товары для дома',
+ 'Бетховен':'зоотовары',
+ 'Леонардо':'товары для творчества',
+ 'КАНТ':'спорттовары',
+ 'Технопарк':'бытовая техника и электроника',
+ 'Посуда Центр':'посуда и товары для дома',
+ 'Котофей':'детская обувь',
+ 'Аникс':'продуктовые магазины',
+ 'Гулливер и Ко':'детская одежда и игрушки',
+ 'Синар':'одежда, производство и розница',
+ 'Орматек':'мебель и товары для сна',
+ 'Евромоторс':'розничная продажа автозапчастей и автосервис',
+ 'Бауцентр':'стройматериалы и товары для ремонта'
+};
+function shuffleForStudent(items,seed){
+ const ordered=[...items];
+ let state=stableHash(seed)||1;
+ for(let i=ordered.length-1;i>0;i--){
+  state^=state<<13;
+  state^=state>>>17;
+  state^=state<<5;
+  const j=(state>>>0)%(i+1);
+  [ordered[i],ordered[j]]=[ordered[j],ordered[i]];
+ }
+ return ordered;
+}
+function fallbackEmployers(studentId){
+ return {
+  franchise_1c:shuffleForStudent(franchisePool,`franchise:${studentId}`),
+  in_house_retail:shuffleForStudent(Object.entries(retailPool),`retail:${studentId}`)
+   .map(([company,sector])=>({company,sector}))
+ };
 }
 function countLabel(value,forms){
  const n=Math.abs(value)%100,tail=n%10;
@@ -18,7 +53,7 @@ export function experienceLabel(months){
 export function experienceSettings(s){
  const raw=s.targetExperienceYears;
  if(raw==null||typeof raw==='string'&&!raw.trim()||['string','number'].includes(typeof raw)&&/^0+(?:[.,]0*)?$/.test(String(raw).trim())){
-  const offset=stableOffset(s.id);
+  const offset=stableHash(s.id)%7;
   const age=Number(String(s.age??'').trim());
   const target=Number.isInteger(age)&&age>=18&&age<=22?48+offset%2:Number.isInteger(age)&&age>=23&&age<=25?48+offset%4:48+offset;
   return {mode:'default',min_months:48,max_months:54,target_months:target};
@@ -70,6 +105,7 @@ export function buildPrompt(s,rules){
  candidate:{name:s.name,telegram:s.telegram,age:s.age,github:s.github,original_location:s.location,project:s.project,configurations:s.configurations||'',tasks:s.tasks,complex_tasks:s.complex,old_resume:s.resume},
  settings:{title:/начинающ|junior|стаж[её]р/i.test(s.title||'')?'Программист 1С':s.title,track:/начинающ|junior|стаж[её]р/i.test(s.track||'')?'Универсальный профиль':s.track,city:'Москва',show_age:s.showAge,show_github:s.showGithub,fill_metrics:metricConfig.enabled,metrics_mode:metricConfig.mode,context_notes:s.notes},
  experience:experienceSettings(s),
+ fallback_employers:fallbackEmployers(s.id),
  metrics:metricConfig.metrics,
  jobs:s.jobs.filter(j=>Object.values(j).some(v=>typeof v==='string'&&v.trim())),
  as_of_date:new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Moscow'}).format(new Date())

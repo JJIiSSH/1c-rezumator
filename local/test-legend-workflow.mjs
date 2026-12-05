@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {produceMaterial} from './material-workflow.mjs';
 import {validateLegendPlan} from './legend-plan.mjs';
-import {parseLegendResult,buildLegendReviewPrompt} from './engine.mjs';
+import {parseLegendResult,buildPrompt,buildLegendReviewPrompt} from './engine.mjs';
 import {plan,result,student} from './test-fixtures/legend.mjs';
 import {currentMonth} from './resume-chronology.mjs';
 
@@ -42,6 +42,27 @@ test('Вакансия доступна обоим этапам, сохраня�
  assert.equal(inputs.length,2);
  for(const input of inputs){assert.equal(input.legend_notes,vacancy);assert.equal(input.current_resume,source.result.resume_text);assert.equal(input.settings.metrics_mode,'off');assert.deepEqual(input.metrics,[]);}
  assert.deepEqual(source,original);assert.deepEqual(inputs[1].case_plan,plan);
+});
+test('Пулы компаний перемешиваются по анкете и не попадают в запрос легенды',()=>{
+ const options=id=>JSON.parse(buildPrompt({...student,id},'').split('(JSON):\n')[1]).fallback_employers;
+ const first=options('student_1');
+ assert.deepEqual(options('student_1'),first);
+ assert.equal(new Set(first.franchise_1c).size,5);
+ assert.equal(new Set(first.in_house_retail.map(({company})=>company)).size,13);
+ const starts=Array.from({length:24},(_,i)=>options('student_'+i));
+ assert(new Set(starts.map(pool=>pool.franchise_1c[0])).size>1);
+ assert(new Set(starts.map(pool=>pool.in_house_retail[0].company)).size>1);
+ assert(!buildLegendReviewPrompt(student,'',plan).includes('fallback_employers'));
+});
+test('Новое резюме с исключённым работодателем отклоняется',async()=>{
+ const now=currentMonth(),stamp=n=>`${Math.floor(n/12)}-${String(n%12+1).padStart(2,'0')}`;
+ const generate=company=>produceMaterial({student:{...student,targetExperienceYears:'4'},rules:'',kind:'resume',run:async()=>({
+  text:JSON.stringify({...student.result,resume_text:`Опыт работы: 4 года\nКАНТ\nПрограммист 1С\n${stamp(now-23)} - по настоящее время\n\n${company}\nПрограммист 1С\n${stamp(now-47)} - ${stamp(now-24)}`})
+ })});
+ for(const company of ['ООО «Софт-Баланс»','Техноснаб','ГК Кодерлайн','Кондерлайн','ИнфоСофт','Подружка','Снежная Королева']){
+  await assert.rejects(generate(company),/исключённого работодателя/);
+ }
+ assert.match((await generate('1С-Архитектор бизнеса')).resume_text,/1С-Архитектор бизнеса/);
 });
 test('Служебные оговорки в готовом ответе отклоняются, вопросы проверки остаются отдельно',async()=>{
  const leaked={...result,legend_text:'## Причина ухода\nПричина не указана в исходных данных. Нужен мой фактический ответ.'};

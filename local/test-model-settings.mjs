@@ -51,3 +51,17 @@ test('keeps independent choices for ChatGPT and Claude and migrates old settings
   assert.deepEqual(settings.snapshot('openai'),{provider:'openai',model:'another-model',reasoning_effort:'medium'});
  }finally{await rm(dir,{recursive:true,force:true});}
 });
+
+test('a generation being admitted keeps its provider while the model list loads',async()=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'rezumator-provider-race-'));
+ try{
+  const {promise,resolve}=Promise.withResolvers();
+  const settings=new ModelSettings(path.join(dir,'settings.json'),{list:()=>promise});
+  const chatgpt=settings.snapshot();
+  const admitting=settings.validatedSnapshot();
+  await settings.save({provider:'anthropic',model:'opus',reasoning_effort:'high'},chatgpt);
+  resolve(catalog);
+  assert.deepEqual(await admitting,chatgpt);
+  assert.deepEqual(await settings.validatedSnapshot(),{provider:'anthropic',model:'opus',reasoning_effort:'high'});
+ }finally{await rm(dir,{recursive:true,force:true});}
+});

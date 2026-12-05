@@ -6,7 +6,7 @@ import {parseConnections} from './desktop-settings.mjs';
 import {GENERATION_PROVIDERS,ModelClient,ModelSettings,validateProvider} from './model-settings.mjs';
 import {DriveClient} from './drive-client.mjs';
 import {mergeDriveRows,sheetUrl} from './drive-import.mjs';
-import {applyStudentChanges} from './state-sync.mjs';
+import {applyStudentChanges,same} from './state-sync.mjs';
 import {NotionClient} from './notion-client.mjs';
 import {codexExecutable} from './runtime-paths.mjs';
 import {NotionExports,notionWorkspace} from './notion-export.mjs';
@@ -17,7 +17,7 @@ import {spawn,spawnSync} from 'node:child_process';
 import {randomBytes,randomUUID,createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
-import {buildPrompt,validateStudent,normalizeResumeText,buildLegendPrompt} from './engine.mjs';
+import {buildPrompt,validateStudent,normalizeResumeText,buildLegendPrompt,inputSignature,legendSignature} from './engine.mjs';
 import {runModel} from './model-runner.mjs';
 import {produceMaterial} from './material-workflow.mjs';
 const root=path.dirname(fileURLToPath(import.meta.url));
@@ -74,14 +74,37 @@ async function accountStatus(provider=modelSettings.snapshot().provider){
 function auth(){const r=spawnSync(codex,['login','status'],{env,encoding:'utf8',timeout:7000});const t=(r.stdout||'')+(r.stderr||'');return {connected:r.status===0&&/Logged in using ChatGPT/i.test(t),message:r.status===0&&/Logged in using ChatGPT/i.test(t)?'Подписка ChatGPT':'Войдите в Codex через ChatGPT: codex login'};}
 const driveClient=new DriveClient({codex,env,cwd:runDir});
 let driveStatus={status:'idle',message:'',sourceUrl:connectionSettings.sheetUrl};
-const jobs=new Map();let active=null;let saveQueue=Promise.resolve();
+const generationLimit=3;
+const jobs=new Map();
+// Reserve capacity during request preparation, then keep the slot until the model process stops.
+const activeGenerations=new Map();
+let accountBusy=false,stopping=false,saveQueue=Promise.resolve();
 function json(res,status,data){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(data));}
 async function body(req,limit=2_000_000){let bytes=0;const chunks=[];for await(const c of req){bytes+=c.length;if(bytes>limit)throw new Error('Слишком большой файл или анкета');chunks.push(c);}return Buffer.concat(chunks);}
-function stop(job){if(job.child&&!job.child.killed){job.child.kill('SIGTERM');setTimeout(()=>{try{job.child.kill('SIGKILL');}catch{}},1500).unref();}job.status='cancelled';job.message='Генерация остановлена';}
+function stop(job){
+ if(job.status!=='running')return;
+ job.status='cancelled';job.message='Генерация остановлена';
+ const child=job.child;
+ if(child&&child.exitCode===null&&child.signalCode===null){
+  child.kill('SIGTERM');
+  setTimeout(()=>{
+   if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');
+  },1500).unref();
+ }
+}
 function publicJob(j){return {id:j.id,studentId:j.studentId,kind:j.kind||'resume',provider:j.provider,providerName:j.providerName,model:j.model,reasoning_effort:j.reasoning_effort,status:j.status,message:j.message,result:j.result||null,createdAt:j.createdAt,stage:j.stage||null,errorCode:j.errorCode||null};}
-function generate(s,rules,kind='resume',settings){
+function generationInputDigest(student,kind){
+ const normalized={...defaults,...student};
+ const signature=JSON.parse(kind==='legend'?legendSignature(normalized):inputSignature(normalized));
+ if(kind==='legend')signature.input=JSON.parse(signature.input);
+ const canonical=JSON.stringify(signature,(_key,value)=>value&&typeof value==='object'&&!Array.isArray(value)
+  ?Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])):value);
+ return createHash('sha256').update(canonical).digest('hex');
+}
+function generate(s,rules,kind='resume',settings,requestId){
  const {provider,model,reasoning_effort}=settings,providerName=GENERATION_PROVIDERS[provider].name;
- const job={id:randomUUID(),studentId:s.id,kind,provider,providerName,model,reasoning_effort,status:'running',message:kind==='legend'?'Этап 1/2: собираем профиль и карточки кейсов…':`${providerName} готовит резюме…`,createdAt:Date.now()};jobs.set(job.id,job);active=job;
+ const inputDigest=generationInputDigest(s,kind);
+ const job={id:randomUUID(),requestId,studentId:s.id,kind,provider,providerName,model,reasoning_effort,inputDigest,status:'running',message:kind==='legend'?'Этап 1/2: собираем профиль и карточки кейсов…':`${providerName} готовит резюме…`,createdAt:Date.now()};jobs.set(job.id,job);activeGenerations.set(s.id,job);
  for(const [id,j]of jobs)if(j.status!=='running'&&Date.now()-j.createdAt>3_600_000)jobs.delete(id);
  void (async()=>{
   try{
@@ -93,7 +116,7 @@ function generate(s,rules,kind='resume',settings){
    if(job.status!=='running')return;
    job.result={...result,rules_version:rulesVersion(rules),provider,model,reasoning_effort};job.status='done';job.message=kind==='legend'?'Легенда готова':'Резюме готово';
   }catch(e){if(job.status==='running'){job.status='error';job.message=e instanceof SyntaxError?`${providerName} вернул ответ в неожиданном формате. Повторите генерацию.`:e.message;job.errorCode=/^GENERATION_[A-Z_]+$/.test(e.code||'')?e.code:'GENERATION_FAILED';console.warn(JSON.stringify({event:'generation_failed',jobId:job.id,studentId:job.studentId,kind,stage:job.stage||null,provider,model,errorCode:job.errorCode,providerCode:e.providerCode||null}));}}
-  finally{if(active===job)active=null;}
+  finally{if(activeGenerations.get(s.id)===job)activeGenerations.delete(s.id);}
  })();return job;
 }
 async function importDrive(){
@@ -117,18 +140,21 @@ const server=http.createServer(async(req,res)=>{try{
  const url=new URL(req.url,origin);
  if(url.pathname==='/api/session'&&req.method==='GET'){json(res,200,{token:csrf});return;}
  if(url.pathname.startsWith('/api/')&&req.headers['x-rezumator-token']!==csrf){json(res,403,{error:'Обновите страницу'});return;}
- if(url.pathname==='/api/status'&&req.method==='GET'){json(res,200,{...await accountStatus(),desktop,...modelSettings.snapshot(),rules_version:rulesVersion(await readRules()),legend_rules_version:rulesVersion(await readLegendRules())});return;}
+ if(url.pathname==='/api/status'&&req.method==='GET'){json(res,200,{...await accountStatus(),desktop,...modelSettings.snapshot(),rules_version:rulesVersion(await readRules()),legend_rules_version:rulesVersion(await readLegendRules()),generation_limit:generationLimit,generation_active:activeGenerations.size});return;}
  if(desktop&&url.pathname.startsWith('/api/account/')){
-  if(active||connectionBusy||connectionWizard.operation||driveStatus.status==='running'||notionExports.busy){json(res,409,{error:'Дождитесь завершения текущей операции перед сменой аккаунта.'});return;}
+  if(activeGenerations.size||accountBusy||connectionBusy||connectionWizard.operation||driveStatus.status==='running'||notionExports.busy){json(res,409,{error:'Дождитесь завершения текущей операции перед сменой аккаунта.'});return;}
   const provider=modelSettings.snapshot().provider,client=provider==='anthropic'?claudeAccountClient:accountClient;
-  if(url.pathname==='/api/account/login'&&req.method==='POST'){json(res,200,await client.login());return;}
-  if(url.pathname==='/api/account/code'&&req.method==='POST'){if(provider!=='anthropic')throw Error('Код входа нужен только для Claude.');const {code}=JSON.parse((await body(req,4000)).toString());json(res,200,await claudeAccountClient.submitCode(code));return;}
-  if(url.pathname==='/api/account/cancel'&&req.method==='POST'){await client.cancel();json(res,200,{ok:true});return;}
-  if(url.pathname==='/api/account/logout'&&req.method==='POST'){
-   await client.logout();
-   if(provider==='openai'){await saveConnections({...connectionSettings,sheetVerified:null,notionVerifiedAt:null});connectionWizard.close();notionProbe.close();modelClient.close();driveClient.close();notionClient.close();}
-   json(res,200,{ok:true});return;
-  }
+  accountBusy=true;
+  try{
+   if(url.pathname==='/api/account/login'&&req.method==='POST'){json(res,200,await client.login());return;}
+   if(url.pathname==='/api/account/code'&&req.method==='POST'){if(provider!=='anthropic')throw Error('Код входа нужен только для Claude.');const {code}=JSON.parse((await body(req,4000)).toString());json(res,200,await claudeAccountClient.submitCode(code));return;}
+   if(url.pathname==='/api/account/cancel'&&req.method==='POST'){await client.cancel();json(res,200,{ok:true});return;}
+   if(url.pathname==='/api/account/logout'&&req.method==='POST'){
+    await client.logout();
+    if(provider==='openai'){await saveConnections({...connectionSettings,sheetVerified:null,notionVerifiedAt:null});connectionWizard.close();notionProbe.close();modelClient.close();driveClient.close();notionClient.close();}
+    json(res,200,{ok:true});return;
+   }
+  }finally{accountBusy=false;}
  }
  if(desktop&&url.pathname==='/api/connections'&&req.method==='GET'){json(res,200,connectionSettings);return;}
  if(desktop&&url.pathname==='/api/connections/status'&&req.method==='GET'){
@@ -197,15 +223,29 @@ const server=http.createServer(async(req,res)=>{try{
  if(url.pathname==='/api/state'&&req.method==='GET'){json(res,200,state);return;}
  if(url.pathname==='/api/state/changes'&&req.method==='POST'){
   const changes=JSON.parse((await body(req,12_000_000)).toString());
+  const jobId=req.headers['x-rezumator-generation-job'];
   let response;
   const transaction=saveQueue.catch(()=>{}).then(async()=>{
    const merged=applyStudentChanges(state,changes);
    if(merged.conflicts.length){response={conflicts:merged.conflicts};return;}
+   if(jobId!==undefined){
+    const job=jobs.get(jobId);
+    const outputKey=job?.kind==='legend'?'legend':'result';
+    const student=merged.students.find(item=>item.id===job?.studentId);
+    const updatesStudent=changes.some(change=>change.id===job?.studentId);
+    if(job?.status!=='done'||!student||!updatesStudent||!same(student[outputKey],job.result)){
+     response={code:'GENERATION_JOB_UNAVAILABLE',error:'Задание для сохранения результата не найдено или не завершено.'};return;
+    }
+    if(generationInputDigest(student,job.kind)!==job.inputDigest){
+     response={code:'GENERATION_STALE',error:'Анкета или исходное резюме изменились во время генерации. Результат не сохранён.'};return;
+    }
+   }
    merged.students.forEach(validateStudent);
    const tmp=path.join(dataDir,'students.tmp');await writeFile(tmp,JSON.stringify(merged.students,null,2),{mode:0o600});await rename(tmp,path.join(dataDir,'students.json'));
    state=merged.students;response={students:state};
   });saveQueue=transaction;await transaction;
   if(response.conflicts)json(res,409,{error:'Это поле уже изменено в другом окне. Ваш текст оставлен в редакторе: скопируйте его перед обновлением страницы.',conflicts:response.conflicts});
+  else if(response.code)json(res,409,response);
   else json(res,200,response);return;
  }
  if(url.pathname==='/api/state'&&req.method==='POST'){
@@ -216,10 +256,40 @@ const server=http.createServer(async(req,res)=>{try{
  if(url.pathname==='/api/legend/prompt'&&req.method==='POST'){const s=JSON.parse((await body(req)).toString());const rules=await readLegendRules();json(res,200,{prompt:buildLegendPrompt(s,rules),rules_version:rulesVersion(rules)});return;}
  if((url.pathname==='/api/generate'||url.pathname==='/api/legend/generate')&&req.method==='POST'){
   const kind=url.pathname==='/api/legend/generate'?'legend':'resume';
-  if(active){json(res,409,{error:'Уже идёт генерация. Дождитесь её завершения.'});return;}
-  const s=validateStudent(JSON.parse((await body(req)).toString()));if(kind==='legend')buildLegendPrompt(s,'');const settings=await modelSettings.validatedSnapshot();
-  if(!(await accountStatus(settings.provider)).connected){json(res,400,{error:`Войдите в ${GENERATION_PROVIDERS[settings.provider].name}. API-ключ не используется.`});return;}
-  const rules=kind==='legend'?await readLegendRules():await readRules();if(active){json(res,409,{error:'Уже идёт генерация. Дождитесь её завершения.'});return;}json(res,202,publicJob(generate(s,rules,kind,settings)));return;
+  const s=validateStudent(JSON.parse((await body(req)).toString()));
+  const requestId=req.headers['x-rezumator-request-id'];
+  if(requestId!==undefined&&!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId))throw Error('Некорректный идентификатор запроса генерации.');
+  if(stopping){json(res,503,{error:'Резюматор останавливается. Повторите после запуска.'});return;}
+  if(accountBusy){json(res,409,{error:'Дождитесь завершения смены аккаунта.'});return;}
+  if(activeGenerations.has(s.id)){
+   json(res,409,{code:'GENERATION_STUDENT_BUSY',error:'Для этого ученика уже идёт генерация.'});return;
+  }
+  if(activeGenerations.size>=generationLimit){
+   json(res,409,{code:'GENERATION_CAPACITY',error:'Все три места заняты. Дождитесь завершения одной из генераций.'});return;
+  }
+  if(requestId&&[...jobs.values(),...activeGenerations.values()].some(entry=>entry.requestId===requestId)){
+   json(res,409,{error:'Запрос генерации уже принят.'});return;
+  }
+  const reservation={requestId};
+  activeGenerations.set(s.id,reservation);
+  try{
+   if(kind==='legend')buildLegendPrompt(s,'');
+   const settings=await modelSettings.validatedSnapshot();
+   if(!(await accountStatus(settings.provider)).connected){json(res,400,{error:`Войдите в ${GENERATION_PROVIDERS[settings.provider].name}. API-ключ не используется.`});return;}
+   const rules=kind==='legend'?await readLegendRules():await readRules();
+   if(stopping){json(res,503,{error:'Резюматор останавливается. Повторите после запуска.'});return;}
+   json(res,202,publicJob(generate(s,rules,kind,settings,requestId)));return;
+  }finally{
+   if(activeGenerations.get(s.id)===reservation)activeGenerations.delete(s.id);
+  }
+ }
+ if(url.pathname==='/api/jobs'&&req.method==='GET'){
+  const requestId=url.searchParams.get('requestId');
+  if(!requestId)throw Error('Укажите идентификатор запроса генерации.');
+  const job=[...jobs.values()].find(entry=>entry.requestId===requestId);
+  if(job){json(res,200,publicJob(job));return;}
+  if([...activeGenerations.values()].some(entry=>entry.requestId===requestId)){json(res,202,{status:'starting'});return;}
+  json(res,404,{error:'Запрос генерации не найден.'});return;
  }
  if(url.pathname.startsWith('/api/jobs/')){const id=url.pathname.split('/')[3],j=jobs.get(id);if(!j){json(res,404,{error:'Задание не найдено. Возможно, сервер перезапускался.'});return;}if(req.method==='DELETE')stop(j);if(req.method==='GET'||req.method==='DELETE'){json(res,200,publicJob(j));return;}}
  if(url.pathname==='/api/export/pdf'&&req.method==='POST'){
@@ -252,4 +322,14 @@ const server=http.createServer(async(req,res)=>{try{
  }catch(e){if(!res.headersSent)json(res,400,{error:e.message||'Ошибка запроса'});else res.end();}});
 server.on('error',e=>{console.error(e.code==='EADDRINUSE'?`Порт ${port} занят. Возможно, 1с-резюматор уже запущен.`:e.message);process.exitCode=1;});
 server.listen(port,'127.0.0.1',()=>{port=server.address().port;origin=`http://127.0.0.1:${port}`;process.parentPort?.postMessage({type:'ready',origin});console.log(`1с-резюматор: ${origin}`);if(process.env.REZUMATOR_OPEN_BROWSER==='1')spawn('open',[origin],{stdio:'ignore'}).on('error',()=>{});});
-for(const sig of ['SIGINT','SIGTERM'])process.on(sig,()=>{connectionWizard?.close();notionProbe?.close();accountClient?.close();claudeAccountClient.close();modelClient.close();driveClient.close();notionClient.close();if(active)stop(active);server.close(()=>process.exit(0));setTimeout(()=>process.exit(0),2500).unref();});
+for(const sig of ['SIGINT','SIGTERM'])process.on(sig,()=>{
+ if(stopping)return;
+ stopping=true;
+ connectionWizard?.close();notionProbe?.close();accountClient?.close();claudeAccountClient.close();modelClient.close();driveClient.close();notionClient.close();
+ for(const job of activeGenerations.values())if(job)stop(job);
+ server.close(()=>{
+  // Let cancelled model children close before the service exits and releases the ports.
+  const closing=setInterval(()=>{if(!activeGenerations.size){clearInterval(closing);process.exit(0);}},25);
+ });
+ setTimeout(()=>process.exit(0),2500).unref();
+});

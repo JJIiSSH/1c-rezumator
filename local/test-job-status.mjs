@@ -16,3 +16,35 @@ test('Завершение и ошибка остаются у своего уч
  f.run("showJob('Ошибка',true,'s1');activeJob=null;selected='s1';renderJobStatus();");assert.equal(f.nodes.get('#jobStatus').classList.contains('error'),true);assert.equal(f.nodes.get('#cancel').classList.contains('hidden'),true);
  f.run("selected='s2';renderJobStatus();");assert.equal(f.nodes.get('#jobStatus').textContent,'');assert.equal(f.nodes.get('#jobStatus').classList.contains('hidden'),true);
 });
+
+test('При параллельной генерации статус и отмена относятся к выбранной анкете',()=>{
+ const f=fixture();
+ f.run(`
+  generationBatch={running:true,tasks:[
+   {studentId:'s1',phase:'generating',job:{id:'resume-1',kind:'resume'}},
+   {studentId:'s2',phase:'generating',job:{id:'legend-2',kind:'legend'}},
+   {studentId:'s3',phase:'publishing',job:null}
+  ]};
+  selected='s1';
+  showJob('Готовим резюме',false,'s1');
+  showJob('Готовим легенду',false,'s2');
+  showJob('Публикуем карту',false,'s3');
+ `);
+ const status=f.nodes.get('#jobStatus'),cancel=f.nodes.get('#cancel');
+ assert.equal(status.textContent,'Готовим резюме');
+ assert.equal(cancel.classList.contains('hidden'),false);
+ assert.equal(cancel.disabled,false);
+
+ f.run("selected='s2';renderJobStatus();showJob('Поздний ответ',false,'s1');");
+ assert.equal(status.textContent,'Готовим легенду');
+ assert.equal(cancel.classList.contains('hidden'),false);
+ assert.equal(cancel.disabled,false);
+
+ f.run("selected='s3';renderJobStatus();");
+ assert.equal(status.textContent,'Публикуем карту');
+ assert.equal(cancel.disabled,true);
+
+ f.run("selected='s4';renderJobStatus();");
+ assert.equal(status.classList.contains('hidden'),true);
+ assert.equal(cancel.classList.contains('hidden'),true);
+});
