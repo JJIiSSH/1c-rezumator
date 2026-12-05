@@ -21,6 +21,11 @@ export const MATCHER_PRESETS=[
  }
 ];
 
+const CONFIGURATION_NAMES=new Map([
+ ['erp 2.5','1С:ERP Управление предприятием 2.5'],
+ ['бп 3.0','Бухгалтерия предприятия 3.0']
+]);
+
 export function normalizeForMatch(value){
  return String(value??'')
   .toLocaleLowerCase('ru')
@@ -50,10 +55,12 @@ export function parseTags(input){
 }
 
 function tagVariants(tag){
- return tag
+ const variants=tag
   .split(/\s*[/|]\s*/)
   .map(part=>part.trim())
   .filter(Boolean);
+ const fullNames=variants.map(variant=>CONFIGURATION_NAMES.get(normalizeForMatch(variant).replace(/^1[сc]:/,''))).filter(Boolean);
+ return fullNames.length?parseTags([...variants,...fullNames]):variants;
 }
 
 function buildVariantRegex(variant){
@@ -61,7 +68,7 @@ function buildVariantRegex(variant){
  if(!normalized)return null;
  // Match flexible whitespace and dash variants inside multi-word/hyphenated skills.
  const pattern=escapeRegex(normalized)
-  .replace(/\\ /g,'\\s+')
+  .replace(/ /g,'\\s+')
   .replace(/-/g,'[-–—−]');
  const startsWord=/^[\p{L}\p{N}]/u.test(normalized);
  const endsWord=/[\p{L}\p{N}]$/u.test(normalized);
@@ -163,31 +170,38 @@ function extractExperienceBlock(text){
 }
 
 function extractAboutBlock(text){
- const m=text.match(/(?<![\p{L}\p{N}])Обо мне(?![\p{L}\p{N}])([\s\S]*)/iu);
+ const m=text.match(/^[ \t]*Обо мне(?![\p{L}\p{N}])[ \t]*:?[ \t]*([\s\S]*)/imu);
  if(!m)return '';
- return m[1]
+ const end=m[1].search(/^[ \t]*(?:Опыт работы|Образование|Ключевые навыки|Навыки|Дополнительная информация|Рекомендации|Портфолио|Знание языков)(?=[ \t]*(?:[:—–-]|\r?$))/imu);
+ return (end<0?m[1]:m[1].slice(0,end))
   .replace(/[^\n]*Резюме обновлено[^\n]*/gi,'')
   .replace(/\s+/g,' ')
   .trim();
 }
 
 function parseExperienceMonths(text){
- const m=text.match(/Опыт работы\s*[—–-]\s*(?:(\d+)\s*(?:год[а]?|лет))?\s*(?:(\d+)\s*месяц(?:а|ев)?)?/i);
+ const m=text.match(/Опыт работы\s*[:—–-]\s*(?:(\d+)\s*(?:год[а]?|лет))?\s*(?:(\d+)\s*месяц(?:а|ев)?)?/i);
  if(!m||(!m[1]&&!m[2]))return null;
  return (Number(m[1]||0)*12)+Number(m[2]||0);
 }
 
-export function auditHhResume(text){
- const source=String(text??'').trim();
- if(!source)return {score:0,passedCount:0,totalCount:0,checks:[]};
+function isAnalystTitle(title){
+ return /(?<![\p{L}\p{N}])(?:аналитик(?:-консультант)?[\s-]*1[сc]|1[сc][\s-]*аналитик)(?![\p{L}\p{N}])/iu.test(title);
+}
 
+export function auditHhResume(text,{title}={}){
+ const source=String(text??'').trim();
  const header=extractHeaderBlock(source);
+ const titleMatch=header.match(/^[ \t]*Желаемая должность(?: и зарплата)?[ \t]*:?[ \t]*(?:\r?\n\s*)?([^\r\n]+)/im);
+ const targetTitle=titleMatch?.[1].trim()||header.split(/\r?\n/).find(isAnalystTitle)||title||'';
+ if(!source||isAnalystTitle(targetTitle))return {score:0,passedCount:0,totalCount:0,checks:[]};
+
  const experience=extractExperienceBlock(source);
  const about=extractAboutBlock(source);
  const checks=[];
 
  // 1. Город проживания: Москва
- const cityMatch=header.match(/Проживает:\s*([^\n]+)/i);
+ const cityMatch=header.match(/Проживает:\s*([^\n]+)/i)||header.match(/^[ \t]*(Москва)[ \t]*\r?$/im);
  const city=cityMatch?cityMatch[1].trim():'';
  const isMoscow=/москва/i.test(city);
  checks.push({
@@ -199,8 +213,9 @@ export function auditHhResume(text){
  });
 
  // 2. Готовность к переезду
- const notReloc=/не\s+готов[а]?\s+к\s+переезду/i.test(header);
- const readyReloc=/(?<!не\s)готов[а]?\s+к\s+переезду/i.test(header);
+ const readiness=header.match(/готовность\s+к\s+переезду\s+и\s+командировкам\s*:\s*(да|нет)(?![\p{L}\p{N}])/iu)?.[1].toLowerCase();
+ const notReloc=readiness==='нет'||/не\s+готов[а]?\s+к\s+переезду/i.test(header);
+ const readyReloc=readiness==='да'||/готов[а]?\s+к\s+переезду/i.test(header);
  checks.push({
   id:'relocation',
   label:'Готовность к переезду',
@@ -210,8 +225,8 @@ export function auditHhResume(text){
  });
 
  // 3. Готовность к командировкам
- const notTrips=/не\s+готов[а]?\s+к\s+командировкам/i.test(header);
- const readyTrips=/(?<!не\s)готов[а]?\s+к\s+командировкам/i.test(header);
+ const notTrips=readiness==='нет'||/не\s+готов[а]?\s+к\s+командировкам/i.test(header);
+ const readyTrips=readiness==='да'||/готов[а]?\s+к\s+командировкам/i.test(header);
  checks.push({
   id:'trips',
   label:'Готовность к командировкам',
@@ -231,7 +246,7 @@ export function auditHhResume(text){
  });
 
  // 5. Telegram и контакты
- const hasTg=/(?:telegram|тг|tg)\s*[:\-]?\s*@?[a-z0-9_]{3,}|t\.me\/[a-z0-9_]{3,}|@[a-z0-9_]{4,}/i.test(source);
+ const hasTg=/(?<![\p{L}\p{N}_.%+@-])(?:(?:telegram|тг|tg)(?:\s*[:–—-]\s*|\s+)@?[a-z0-9_]{3,}|(?:https?:\/\/)?t\.me\/[a-z0-9_]{3,}|@[a-z0-9_]{4,})(?![\p{L}\p{N}_@-]|\.[\p{L}\p{N}]|:\/\/)/iu.test(source);
  checks.push({
   id:'telegram',
   label:'Указан Telegram',
@@ -278,12 +293,12 @@ export function auditHhResume(text){
  // 9. Опыт работы 4+ года и текущее место
  const months=parseExperienceMonths(source);
  const hasCurrentJob=/(?:по\s+)?настоящее\s+время/i.test(experience||source);
- const enoughMonths=months!==null&&months>=46;
+ const enoughMonths=months!==null&&months>=48;
  checks.push({
   id:'experience',
   label:'Стаж от 4 лет и открытое последнее место',
   status:enoughMonths&&hasCurrentJob?'ok':'fail',
-  detail:months===null?'Не удалось прочитать общий стаж («Опыт работы — ...»).':!enoughMonths?`Суммарный стаж ${Math.floor(months/12)} г. ${months%12} мес. (меньше 4 лет).`:!hasCurrentJob?'Последнее место работы закрыто (нет «настоящее время»).':`Стаж ${Math.floor(months/12)} г. ${months%12} мес., последнее место открыто.`,
+  detail:months===null?'Не удалось прочитать общий стаж («Опыт работы: ...»).':!enoughMonths?`Суммарный стаж ${Math.floor(months/12)} г. ${months%12} мес. (меньше 4 лет).`:!hasCurrentJob?'Последнее место работы закрыто (нет «настоящее время»).':`Стаж ${Math.floor(months/12)} г. ${months%12} мес., последнее место открыто.`,
   fix:!enoughMonths?'Проверить общий стаж в опыте работы (целевой диапазон 4–4,5 года).':'Сделать последнее место работы открытым («по настоящее время»).'
  });
 

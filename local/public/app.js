@@ -854,6 +854,7 @@ function renderReadiness(){const c=completeness(current()),n=c.filter(x=>x.ok).l
 function updateStale(){updateLegendStale();const s=current(),el=$('#stale');if(!el)return;const oldRules=currentRulesVersion&&s.result?.rules_version!==currentRulesVersion;const changed=s.resultSignature!==signature(s);el.classList.toggle('hidden',!oldRules&&!changed);el.textContent=oldRules?'Правила генерации обновились. Это резюме создано по прежним правилам — сгенерируй новую версию.':'Исходные данные изменились. Сгенерируй новую версию, чтобы учесть правки.';}
 function renderResultMode(){
  const legend=resultView==='legend',matcher=resultView==='matcher',s=current();
+ if(matcherUpload&&(!matcher||matcherUpload.studentId!==selected))matcherUpload=null;
  $$('.result-tab').forEach(b=>{const on=b.dataset.resultView===resultView;b.classList.toggle('active',on);b.setAttribute('aria-selected',String(on));});
  $('#resultHeading').textContent=matcher?'Проверка резюме по признакам':legend?'Легенда для собеседования':'Резюме и проверка';
  $('#resumeReadiness').classList.toggle('hidden',legend||matcher);$('#legendIntro').classList.toggle('hidden',!legend);
@@ -894,15 +895,26 @@ function renderLegend(){
 }
 let matcherTags=(()=>{try{const saved=JSON.parse(localStorage.getItem('rezumator:matcher-tags')||'null');return Array.isArray(saved)?parseTags(saved):[...MATCHER_PRESETS[0].tags];}catch{return [...MATCHER_PRESETS[0].tags];}})();
 const matcherState={source:'auto',text:'',fileName:'',showHighlight:false};
+let matcherUpload=null;
 function saveMatcherTags(){try{localStorage.setItem('rezumator:matcher-tags',JSON.stringify(matcherTags));}catch{}}
 function resolveMatcherText(){
  const s=current();
  if(matcherState.source==='custom'||matcherState.source==='file')return {text:matcherState.text,label:matcherState.source==='file'?`Файл: ${matcherState.fileName}`:'Свой текст'};
- if(matcherState.source==='generated'&&s?.result?.resume_text?.trim())return {text:s.result.resume_text,label:'Готовое резюме ученика'};
- if(matcherState.source==='source'&&s?.resume?.trim())return {text:s.resume,label:'Исходное резюме из анкеты'};
- if(s?.result?.resume_text?.trim())return {text:s.result.resume_text,label:'Готовое резюме ученика'};
- if(s?.resume?.trim())return {text:s.resume,label:'Исходное резюме из анкеты'};
+ const generated=s?.result?.resume_text;
+ if(s?.resume?.trim()&&(matcherState.source==='source'||!generated?.trim()))return {text:s.resume,label:'Исходное резюме из анкеты',title:s.title};
+ if(generated?.trim())return {text:generated,label:'Готовое резюме ученика',title:s.title};
  return {text:'',label:'Вставьте текст или загрузите файл'};
+}
+function setMatcherSource(source,text='',fileName=''){
+ matcherUpload=null;
+ Object.assign(matcherState,{source,text,fileName});
+}
+function matcherUploadLabel(){
+ return matcherUpload?'Читаем файл…':matcherState.fileName||'Загрузить PDF для мэтча';
+}
+function updateMatcherUploadLabel(){
+ const title=$('#matcherUploadTitle');
+ if(title)title.textContent=matcherUploadLabel();
 }
 function matcherScoreTone(score,total){
  if(!total)return 'neutral';
@@ -913,7 +925,7 @@ function matcherScoreTone(score,total){
 function updateMatcherResults(){
  const container=$('#matcherResults');if(!container)return;
  const text=$('#matcherText')?.value??'';
- const audit=auditHhResume(text);
+ const audit=auditHhResume(text,{title:resolveMatcherText().title});
  const res=matchResume(text,matcherTags);
  const auditTone=matcherScoreTone(audit.score,audit.totalCount);
  const tagTone=matcherScoreTone(res.score,res.totalCount);
@@ -927,11 +939,11 @@ function updateMatcherResults(){
     <div><span class="matcher-score-value">${audit.score}%</span><span class="matcher-score-sub">Чек-лист hh.ru · ${audit.passedCount} из ${audit.totalCount}${issuesCount?` · правок: ${issuesCount}`:' · всё ок'}</span></div>
     <button type="button" class="secondary-button matcher-copy-fixes" id="matcherCopyFixes">${issuesCount?'Скопировать правки для ученика':'Скопировать итог'}</button>
    </div>
-   <div class="matcher-bar" aria-hidden="true"><div class="matcher-bar-fill" style="width:${audit.score}%"></div></div>
+   <progress class="matcher-bar" max="100" value="${audit.score}" aria-hidden="true"></progress>
   </div>
   <div class="matcher-audit-list">${audit.checks.map(c=>`<div class="matcher-audit-row ${c.status}"><span class="matcher-audit-icon">${c.status==='ok'?'✓':c.status==='warn'?'!':'✕'}</span><div><strong>${escape(c.label)}</strong><small>${escape(c.detail)}</small></div></div>`).join('')}</div>
  </div>`:'';
- const tagsHtml=`<div class="matcher-score-card ${tagTone}"><div class="matcher-score-head"><div><span class="matcher-score-value">${res.totalCount?res.score+'%':'—'}</span><span class="matcher-score-sub">${res.totalCount?`Навыки: совпало ${res.matchedCount} из ${res.totalCount}`:'Добавьте навыки или выберите пресет'}</span></div></div><div class="matcher-bar" aria-hidden="true"><div class="matcher-bar-fill" style="width:${res.totalCount?res.score:0}%"></div></div></div>${res.totalCount?`<div class="matcher-groups"><div class="matcher-group"><h4>Найдено · ${res.matched.length}</h4><div class="matcher-chips">${res.matched.length?res.matched.map(item=>`<span class="matcher-chip hit">${escape(item.tag)}<b>×${item.count}</b></span>`).join(''):'<span class="matcher-empty">Пока нет совпадений</span>'}</div></div><div class="matcher-group"><h4>Не найдено · ${res.missing.length}</h4><div class="matcher-chips">${res.missing.length?res.missing.map(item=>`<span class="matcher-chip miss">${escape(item.tag)}</span>`).join(''):'<span class="matcher-empty">Все признаки найдены</span>'}</div></div></div>`:''}${text.trim()&&res.matched.length?`<details class="matcher-highlight" ${matcherState.showHighlight?'open':''}><summary>Подсветка совпадений в тексте</summary><pre class="matcher-preview">${highlightResumeHtml(text,res.matched)}</pre></details>`:''}`;
+ const tagsHtml=`<div class="matcher-score-card ${tagTone}"><div class="matcher-score-head"><div><span class="matcher-score-value">${res.totalCount?res.score+'%':'—'}</span><span class="matcher-score-sub">${res.totalCount?`Навыки: совпало ${res.matchedCount} из ${res.totalCount}`:'Добавьте навыки или выберите пресет'}</span></div></div><progress class="matcher-bar" max="100" value="${res.score}" aria-hidden="true"></progress></div>${res.totalCount?`<div class="matcher-groups"><div class="matcher-group"><h4>Найдено · ${res.matched.length}</h4><div class="matcher-chips">${res.matched.length?res.matched.map(item=>`<span class="matcher-chip hit">${escape(item.tag)}<b>×${item.count}</b></span>`).join(''):'<span class="matcher-empty">Пока нет совпадений</span>'}</div></div><div class="matcher-group"><h4>Не найдено · ${res.missing.length}</h4><div class="matcher-chips">${res.missing.length?res.missing.map(item=>`<span class="matcher-chip miss">${escape(item.tag)}</span>`).join(''):'<span class="matcher-empty">Все признаки найдены</span>'}</div></div></div>`:''}${text.trim()&&res.matched.length?`<details class="matcher-highlight" ${matcherState.showHighlight?'open':''}><summary>Подсветка совпадений в тексте</summary><pre class="matcher-preview">${highlightResumeHtml(text,res.matched)}</pre></details>`:''}`;
  container.innerHTML=auditHtml+tagsHtml;
  const copyFixes=$('#matcherCopyFixes');
  if(copyFixes)copyFixes.onclick=()=>copy(formatAuditFeedback(audit));
@@ -939,13 +951,19 @@ function updateMatcherResults(){
  if(details)details.ontoggle=()=>{matcherState.showHighlight=details.open;};
 }
 async function loadMatcherFile(file){
- if(!file)return;
- if(file.size>15_000_000){toast('Файл должен быть меньше 15 МБ');return;}
+ if(!file||resultView!=='matcher')return;
+ if(file.size>15_000_000){
+  matcherUpload=null;
+  updateMatcherUploadLabel();
+  toast('Файл должен быть меньше 15 МБ');
+  return;
+ }
+ const upload={studentId:selected};
+ matcherUpload=upload;
+ updateMatcherUploadLabel();
  const lower=file.name.toLowerCase();
- const title=$('#matcherUploadTitle');
- if(title)title.textContent='Читаем файл…';
+ let text='',meta='',error;
  try{
-  let text='',meta='';
   if(lower.endsWith('.pdf')||file.type==='application/pdf'){
    const r=await api('/api/pdf',{method:'POST',headers:{'Content-Type':'application/pdf'},body:file});
    text=r.text;
@@ -959,13 +977,19 @@ async function loadMatcherFile(file){
   }else{
    throw new Error('Поддерживаются файлы PDF, DOCX и TXT.');
   }
-  matcherState.source='file';matcherState.text=text;matcherState.fileName=file.name+meta;
-  renderMatcher();
-  toast(`Прочитан файл: ${file.name}${meta}`);
  }catch(err){
-  toast(err.message||'Не удалось прочитать файл');
-  if(title)title.textContent=matcherState.fileName||'Загрузить PDF для мэтча';
+  error=err;
  }
+ if(matcherUpload!==upload||selected!==upload.studentId||resultView!=='matcher')return;
+ if(error){
+  matcherUpload=null;
+  updateMatcherUploadLabel();
+  toast(error.message||'Не удалось прочитать файл');
+  return;
+ }
+ setMatcherSource('file',text,file.name+meta);
+ renderMatcher();
+ toast(`Прочитан файл: ${file.name}${meta}`);
 }
 async function uploadMatcherFile(e){
  const file=e.target.files?.[0];
@@ -986,7 +1010,7 @@ function renderMatcher(){
   </div>
   <div class="matcher-block">
    <div class="matcher-block-head"><strong>Резюме для проверки</strong><span class="matcher-meta"><span id="matcherSourceLabel">${escape(resolved.label)}</span> · <span id="matcherCharCount"></span></span></div>
-   <label class="upload matcher-dropzone" tabindex="0" id="matcherDropzone">↑ <span id="matcherUploadTitle">${escape(matcherState.source==='file'&&matcherState.fileName?matcherState.fileName:'Загрузить PDF для мэтча')}</span><small>Перетащите PDF сюда или нажмите для выбора · также поддерживаются DOCX и TXT (до 15 МБ)</small><input id="matcherFile" type="file" accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"></label>
+   <label class="upload matcher-dropzone" tabindex="0" id="matcherDropzone">↑ <span id="matcherUploadTitle">${escape(matcherUploadLabel())}</span><small>Перетащите PDF сюда или нажмите для выбора · также поддерживаются DOCX и TXT (до 15 МБ)</small><input id="matcherFile" type="file" accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"></label>
    <div class="matcher-sources">
     <button type="button" class="secondary-button" id="matcherUseGenerated" ${hasGenerated?'':'disabled'}>Из готового резюме</button>
     <button type="button" class="secondary-button" id="matcherUseSource" ${hasSource?'':'disabled'}>Из исходного резюме</button>
@@ -1011,16 +1035,21 @@ function renderMatcher(){
  $('#matcherClearTags').onclick=()=>{matcherTags=[];saveMatcherTags();renderMatcher();};
  $('#resultContent').querySelectorAll('[data-remove-tag]').forEach(btn=>btn.onclick=()=>{matcherTags.splice(Number(btn.dataset.removeTag),1);saveMatcherTags();renderMatcher();});
  $('#resultContent').querySelectorAll('[data-preset]').forEach(btn=>btn.onclick=()=>{const preset=MATCHER_PRESETS.find(p=>p.id===btn.dataset.preset);if(!preset)return;matcherTags=parseTags([...matcherTags,...preset.tags]);saveMatcherTags();renderMatcher();toast(`Добавлен пресет: ${preset.label}`);});
- $('#matcherUseGenerated').onclick=()=>{matcherState.source='generated';matcherState.fileName='';renderMatcher();};
- $('#matcherUseSource').onclick=()=>{matcherState.source='source';matcherState.fileName='';renderMatcher();};
+ $('#matcherUseGenerated').onclick=()=>{setMatcherSource('generated');renderMatcher();};
+ $('#matcherUseSource').onclick=()=>{setMatcherSource('source');renderMatcher();};
  $('#matcherFile').onchange=uploadMatcherFile;
  const dropzone=$('#matcherDropzone');
  dropzone.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();$('#matcherFile').click();}};
  dropzone.ondragover=e=>{e.preventDefault();dropzone.classList.add('dragover');};
  dropzone.ondragleave=()=>dropzone.classList.remove('dragover');
  dropzone.ondrop=e=>{e.preventDefault();dropzone.classList.remove('dragover');const file=e.dataTransfer?.files?.[0];if(file)void loadMatcherFile(file);};
- $('#matcherClearText').onclick=()=>{matcherState.source='custom';matcherState.text='';matcherState.fileName='';renderMatcher();$('#matcherText')?.focus();};
- $('#matcherText').oninput=e=>{matcherState.source='custom';matcherState.text=e.target.value;matcherState.fileName='';$('#matcherSourceLabel').textContent='Свой текст';updateMatcherResults();};
+ $('#matcherClearText').onclick=()=>{setMatcherSource('custom');renderMatcher();$('#matcherText')?.focus();};
+ $('#matcherText').oninput=e=>{
+  setMatcherSource('custom',e.target.value);
+  updateMatcherUploadLabel();
+  $('#matcherSourceLabel').textContent='Свой текст';
+  updateMatcherResults();
+ };
  updateMatcherResults();
 }
 function renderResult(){renderResultMode();if(resultView==='matcher'){renderMatcher();return;}if(resultView==='legend'){renderLegend();return;}const s=current(),r=s.result;$('#versionLabel').textContent=r?'Есть результат':'Черновик';if(!r){$('#resultContent').innerHTML='<div class="empty-result"><div class="paper-icon"><i></i><i></i><i></i></div><h3>Здесь появится резюме</h3><p>Заполни анкету или загрузи PDF. Мы соберём текст и покажем, какие сведения стоит дополнить.</p></div>';return;}

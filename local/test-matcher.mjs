@@ -71,6 +71,24 @@ test('matchResume корректно обрабатывает пустой те�
  assert.ok(MATCHER_PRESETS.length>=3);
 });
 
+test('составные навыки совпадают при переносах PDF и сохраняют исходные позиции',()=>{
+ const text='Интеграции: REST\nAPI, REST\u00a0API и REST  API.';
+ const result=matchResume(text,['REST API']);
+ assert.deepEqual(result.matched[0].matches.map(({start,end,value})=>[text.slice(start,end),value]),[
+  ['REST\nAPI','REST\nAPI'],['REST\u00a0API','REST\u00a0API'],['REST  API','REST  API']
+ ]);
+ assert.equal(highlightResumeHtml(text,result.matched).match(/<mark class="match-hit">/g).length,3);
+});
+
+test('пресеты находят полные названия конфигураций из готового резюме',()=>{
+ const tags=MATCHER_PRESETS.find(preset=>preset.id==='1c-erp').tags;
+ const fullName='1С:ERP Управление предприятием 2.5';
+ const result=matchResume(`Стек: ${fullName}, ERP 2.5.`,tags);
+ assert.deepEqual(result.matched[0].matches.map(hit=>hit.value),[fullName,'ERP 2.5']);
+ const tradeTags=MATCHER_PRESETS.find(preset=>preset.id==='1c-trade').tags;
+ assert.deepEqual(matchResume('Стек: 1С:Бухгалтерия предприятия 3.0.',tradeTags).matched.map(hit=>hit.tag),['БП 3.0']);
+});
+
 test('highlightResumeHtml экранирует HTML и подсвечивает совпадения без пересечений',()=>{
  const text='Тег <script> и СКД + 1С:ERP 2.5';
  const res=matchResume(text,['СКД','1С:ERP 2.5','ERP 2.5']);
@@ -82,7 +100,7 @@ test('highlightResumeHtml экранирует HTML и подсвечивает 
 });
 
 test('extractDocxText извлекает текст и абзацы из сжатого и несжатого DOCX',()=>{
- const xml='<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Иван Петров &amp; 1С:ERP 2.5</w:t></w:r></w:p><w:p><w:r><w:t>СКД</w:t><w:tab/><w:t>HTTP-сервисы</w:t><w:br/><w:t>БСП</w:t></w:r></w:p></w:body></w:document>';
+ const xml='<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t/><w:t xml:space="preserve" /></w:r><w:r><w:t>Иван Петров &amp; 1С:ERP 2.5</w:t></w:r></w:p><w:p><w:r><w:t>СКД</w:t><w:tab/><w:t>HTTP-сервисы</w:t><w:br/><w:t>БСП</w:t></w:r></w:p></w:body></w:document>';
  for(const compress of [true,false]){
   const buf=buildZip([{name:'word/document.xml',content:xml,compress}]);
   const text=extractDocxText(buf);
@@ -143,4 +161,41 @@ test('auditHhResume ловит типовые ошибки hh.ru PDF и подт
  assert.equal(good.score,100);
  assert.equal(good.passedCount,good.totalCount);
  assert.match(formatAuditFeedback(good),/замечаний нет/);
+});
+
+test('чек-лист понимает шапку и стаж из готового резюме резюматора',()=>{
+ const resume=`Иван Иванов
+Москва
+Готовность к переезду и командировкам: да
+Желаемая должность и зарплата
+Программист 1С
+Опыт работы: 4 года
+Апрель 2024 - по настоящее время`;
+ const statuses=text=>Object.fromEntries(auditHhResume(text).checks.map(check=>[check.id,check.status]));
+ const current=statuses(resume);
+ for(const id of ['city','relocation','trips','experience'])assert.equal(current[id],'ok',id);
+ const notReady=statuses(resume.replace('командировкам: да','командировкам: нет'));
+ assert.equal(notReady.relocation,'fail');
+ assert.equal(notReady.trips,'fail');
+ assert.equal(statuses(resume.replace('4 года','3 года 10 месяцев')).experience,'fail');
+});
+
+test('чек-лист отличает Telegram от почты и соседние разделы от текста «Обо мне»',()=>{
+ const status=(text,id)=>auditHhResume(text).checks.find(check=>check.id===id).status;
+ for(const text of ['test@example.com','mail+tg@example.com','Telegram: test@example.com']){
+  assert.equal(status(text,'telegram'),'fail',text);
+ }
+ for(const text of ['Telegram: ivan_1c','Ссылка: https://t.me/ivan_1c','Для связи: @ivan_1c.']){
+  assert.equal(status(text,'telegram'),'ok',text);
+ }
+ assert.equal(status('Обо мне\nОпыт работы: 4 года\nСтек: 1С:ERP Управление предприятием 2.5','about'),'fail');
+});
+
+test('для резюме аналитика доступны совпадения навыков без чек-листа разработчика',()=>{
+ const resume='Дмитрий\nЖелаемая должность и зарплата\nАналитик 1С\nОпыт работы\nСбор требований.';
+ assert.deepEqual(auditHhResume(resume),{score:0,passedCount:0,totalCount:0,checks:[]});
+ assert.equal(auditHhResume('Аналитик 1С\nСбор требований.').totalCount,0);
+ assert.equal(auditHhResume('Сбор требований.',{title:'Аналитик 1С'}).totalCount,0);
+ assert.equal(auditHhResume(resume.replace('Аналитик 1С','Программист 1С'),{title:'Аналитик 1С'}).totalCount,12);
+ assert.equal(matchResume(resume,['сбор требований']).matchedCount,1);
 });

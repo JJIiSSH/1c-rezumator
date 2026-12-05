@@ -32,7 +32,8 @@ function xmlToText(xml){
   .replace(/<\/w:tc>/g,'\t')
   .replace(/<\/w:(?:p|tr)>/g,'\n');
  const parts=[];
- const textTag=/<w:t\b[^>]*>([\s\S]*?)<\/w:t>|(\n|\t)/g;
+ // Consume empty runs first so they cannot capture the next run's text.
+ const textTag=/<w:t\b[^>]*\/>|<w:t\b[^>]*>([\s\S]*?)<\/w:t>|(\n|\t)/g;
  let match;
  while((match=textTag.exec(withBreaks))!==null){
   if(match[1]!==undefined)parts.push(decodeXmlEntities(match[1]));
