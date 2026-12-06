@@ -4,7 +4,13 @@
 <body>
 <div class="app-shell">
  <aside class="rail"><a class="brand" href="/"><span class="brand-mark">1с<span>р</span></span><span>1с-резюматор<small>Мастерская резюме</small></span></a>
- <div class="rail-caption"><span>УЧЕНИКИ</span><span id="studentCount">—</span></div><nav id="students" aria-label="Выбор ученика"></nav>
+ <div class="rail-caption"><span>УЧЕНИКИ</span><span id="studentCount" aria-live="polite">—</span></div>
+ <div class="student-search" role="search" aria-label="Ученики">
+  <span class="student-search-icon" aria-hidden="true"></span>
+  <input id="studentSearch" type="search" aria-label="Поиск учеников" aria-controls="students" placeholder="Имя или Telegram" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="search">
+  <button id="clearStudentSearch" type="button" aria-label="Очистить поиск" hidden>×</button>
+ </div>
+ <nav id="students" aria-label="Выбор ученика"></nav>
  <div class="rail-actions">
   <button id="addStudent" class="add-student">＋ Добавить ученика</button>
   <button id="importDrive" class="add-student">Загрузить из Google Drive</button>

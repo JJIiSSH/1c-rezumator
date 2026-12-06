@@ -47,6 +47,19 @@
 .connection-setup .primary-button {width:auto}
 #connectionsMessage {min-height:24px}
 
+.student-search{position:sticky;top:0;z-index:1;margin:0 0 4px;padding:4px 2px;background:#fff}
+.student-search input{appearance:none;width:100%;min-width:0;min-height:38px;padding:8px 36px 8px 32px;border:1px solid var(--line);border-radius:9px;background:#fafbfc;color:var(--ink);font-size:14px}
+.student-search input::placeholder{color:var(--muted)}
+.student-search input:focus{outline:2px solid #c86649;outline-offset:1px;background:white}
+.student-search input::-webkit-search-cancel-button{appearance:none;display:none}
+.student-search-icon{position:absolute;inset-inline-start:13px;top:50%;width:11px;height:11px;border:1.5px solid var(--muted);border-radius:50%;transform:translateY(-65%);pointer-events:none}
+.student-search-icon::after{content:"";position:absolute;left:8px;top:7px;width:5px;height:1.5px;border-radius:1px;background:var(--muted);transform:rotate(45deg);transform-origin:left center}
+.student-search button{position:absolute;inset-inline-end:6px;top:50%;width:30px;height:30px;transform:translateY(-50%);border:0;border-radius:6px;background:transparent;color:var(--muted);font-size:20px;line-height:1}
+.student-search button:hover{background:#edf0f3;color:var(--ink)}
+.student-search button:focus-visible{outline-offset:0}
+.student-handle{overflow-wrap:anywhere}
+.student-list-empty{margin:4px 2px 0;padding:12px;color:var(--muted);font-size:13px;line-height:1.4}
+@media(max-width:600px){.student-search{position:relative;z-index:auto}.student-search input{min-height:44px;padding-inline-end:42px;font-size:16px}.student-search button{width:36px;height:36px}.student-list-empty{margin:0;padding:8px 3px}}
 .rail-actions {margin:16px 0 10px}
 .rail-actions .add-student {width:calc(100% - 16px);margin:5px 8px;padding:10px 8px;line-height:1.35}
 .rail-actions #generateMissing,.rail-actions #generateNotReady,.rail-actions #exportAllNotion {border-style:solid;background:#fafbfc}

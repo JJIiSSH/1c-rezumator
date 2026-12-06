@@ -813,10 +813,29 @@ if($('#generationModel')){
  setInterval(async()=>{if(!loaded||modelSaving||!generationSettings||document.hidden)return;try{const settings=await api('/api/generation-settings');if(!same(settings,generationSettings)){const changedProvider=settings.provider!==generationSettings.provider;generationSettings=settings;if(changedProvider)await loadModels(false,settings.provider);else renderModelPicker();$('#modelSettingsStatus').textContent='Обновлено из другого окна';if($('#desktopAccount')&&!$('#desktopAccount').classList.contains('hidden'))showDesktopAccount(await api('/api/status'));}}catch{}},5000);
 }
 
+function studentSearchWords(value){
+ return String(value??'').normalize('NFKC').toLowerCase().replaceAll('ё','е').trim().split(/\s+/)
+  .map(word=>word.replace(/^(?:https?:\/\/)?(?:www\.)?t\.me\/(@?[a-z0-9_]+)(?:[/?#].*)?$/,'$1').replace(/^@/,''))
+  .filter(Boolean);
+}
+function renderStudentList(){
+ const list=$('#students'),query=$('#studentSearch').value||'',words=studentSearchWords(query);
+ const entries=students.map((student,index)=>({student,index})).filter(({student})=>{
+  if(!words.length)return true;
+  const searchable=studentSearchWords((student.name||'')+' '+(student.telegram||''));
+  return words.every(word=>searchable.some(part=>part.includes(word)));
+ });
+ $('#studentCount').textContent=words.length?`${entries.length} из ${students.length}`:students.length;
+ $('#clearStudentSearch').hidden=!query;
+ list.innerHTML=entries.map(({student:s,index})=>{
+  const status=studentStatus(s);
+  const handle=words.length&&s.name&&s.telegram&&s.name!==s.telegram?`<small class="student-handle">${escape(s.telegram)}</small>`:'';
+  return `<button type="button" class="student ${s.id===selected?'selected':''}" data-student="${escape(s.id)}" ${s.id===selected?'aria-current="true"':''}><span class="avatar">${String(index+1).padStart(2,'0')}</span><span class="student-info"><strong>${escape(s.name||s.telegram||'Новый ученик')}</strong>${handle}<small class="${status.className}">${status.label}</small>${s.legendReady||s.legend?.legend_text?.trim()?`<small class="${s.legendReady?'ready':''}">${s.legendReady?'Легенда готова':'Есть легенда'}</small>`:''}</span></button>`;
+ }).join('')||(words.length?'<p class="student-list-empty">Ученики не найдены</p>':'');
+ list.querySelectorAll('[data-student]').forEach(b=>b.onclick=()=>{selected=b.dataset.student;localStorage.setItem('rezumator:selected',selected);render();});
+}
 function renderStudents(){
- $('#studentCount').textContent=students.length;
- $('#students').innerHTML=students.map((s,i)=>`<button class="student ${s.id===selected?'selected':''}" data-student="${s.id}" ${s.id===selected?'aria-current="true"':''}><span class="avatar">${String(i+1).padStart(2,'0')}</span><span class="student-info"><strong>${escape(s.name||s.telegram||'Новый ученик')}</strong><small class="${studentStatus(s).className}">${studentStatus(s).label}</small>${s.legendReady||s.legend?.legend_text?.trim()?`<small class="${s.legendReady?'ready':''}">${s.legendReady?'Легенда готова':'Есть легенда'}</small>`:''}</span></button>`).join('');
- $('#students').querySelectorAll('[data-student]').forEach(b=>b.onclick=()=>{selected=b.dataset.student;localStorage.setItem('rezumator:selected',selected);render();});
+ renderStudentList();
  renderBatchControls();
 }
 function renderForm(){const s=current();let html='';
@@ -1156,7 +1175,27 @@ $('#cancel').onclick=async()=>{
   showJob('Останавливаем генерацию…',false,job.studentId);
  }catch(error){toast(error.message);}
 };
-$('#addStudent').onclick=()=>{const s={...structuredClone(blank),id:'s_'+crypto.randomUUID().replaceAll('-','')};students.push(s);selected=s.id;tab='questionnaire';setTab();scheduleSave();render();};
+const studentSearch=$('#studentSearch');
+studentSearch.oninput=renderStudentList;
+$('#clearStudentSearch').onclick=()=>{
+ studentSearch.value='';
+ renderStudentList();
+ studentSearch.focus();
+};
+studentSearch.onkeydown=event=>{
+ if(event.isComposing)return;
+ if(event.key==='Escape'&&studentSearch.value){
+  event.preventDefault();
+  $('#clearStudentSearch').click();
+ }else if((event.key==='Enter'||event.key==='ArrowDown')&&studentSearch.value.trim()){
+  const first=$('#students').querySelector('[data-student]');
+  if(!first)return;
+  event.preventDefault();
+  if(event.key==='Enter')first.click();
+  else first.focus();
+ }
+};
+$('#addStudent').onclick=()=>{const s={...structuredClone(blank),id:'s_'+crypto.randomUUID().replaceAll('-','')};students.push(s);selected=s.id;studentSearch.value='';tab='questionnaire';setTab();scheduleSave();render();};
 function setTab(){$$('.tab').forEach(b=>{const on=b.dataset.tab===tab;b.classList.toggle('active',on);b.setAttribute('aria-selected',String(on));});}
 function $$(s){return [...document.querySelectorAll(s)];}
 $$('.tab').forEach(b=>{b.onclick=()=>{tab=b.dataset.tab;setTab();renderForm();};b.onkeydown=e=>{const list=$$('.tab'),i=list.indexOf(b);let n;if(e.key==='ArrowRight')n=(i+1)%list.length;else if(e.key==='ArrowLeft')n=(i+list.length-1)%list.length;else if(e.key==='Home')n=0;else if(e.key==='End')n=list.length-1;else return;e.preventDefault();list[n].focus();list[n].click();};});
